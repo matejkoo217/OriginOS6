@@ -580,7 +580,6 @@ static void force_finger_up(void) {
 #define XTOUCH_DEV "/dev/xiaomi-touch"
 #define XTOUCH_IOC_SET_CUR_VALUE 0x400c5400UL
 #define XTOUCH_MODE_FOD_ENABLE 10
-#define XTOUCH_MODE_DTW_ENABLE 14
 struct xtouch_data {
     uint32_t touchId;
     uint32_t mode;
@@ -605,13 +604,11 @@ static void xtouch_set_mode(uint32_t mode, uint32_t value) {
 }
 static void set_touch_fod(int on) {
     xtouch_set_mode(XTOUCH_MODE_FOD_ENABLE, 1);
-    xtouch_set_mode(XTOUCH_MODE_DTW_ENABLE, 1);
 }
 static void restore_touch_fod(void)
 {
     LOGI("Restoring XTouch FOD state");
     xtouch_set_mode(XTOUCH_MODE_FOD_ENABLE, 1);
-    xtouch_set_mode(XTOUCH_MODE_DTW_ENABLE, 1);
 }
 static void *lcm_uevent_thread(void *arg) {
     (void)arg;
