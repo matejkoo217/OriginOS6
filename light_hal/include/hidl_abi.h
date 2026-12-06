@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Minimal ABI-exact subset of libhidlbase + android.hardware.sensors@2.1 types.
 // For MIUI 14 vendor for Xiaomi 13, OriginOS6.
 #pragma once

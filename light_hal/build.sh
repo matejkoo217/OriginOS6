@@ -36,15 +36,29 @@ LDFLAGS=(
     -Wl,-z,max-page-size=4096 -Wl,-z,common-page-size=4096
     -L"$DEVLIB"
 )
-echo "[1/2] sensors.light.so"
+echo "[1/4] sensors.light.so"
 "$CXX" -shared "${CXXFLAGS[@]}" "${LDFLAGS[@]}" \
     -o "$OUT/sensors.light.so" \
     "$ROOT/src/engine.cpp" "$ROOT/src/subhal.cpp" \
     -lc++ -llog -lutils -ldl -lm
-echo "[2/2] light_probe (standalone SSC probe)"
+echo "[2/4] light_hal_backend"
+"$CXX" -std=c++17 -O2 -fPIE -pie -fvisibility=hidden -fno-exceptions -fno-rtti \
+    -nostdinc++ -I"$LIBCXX" -I"$ROOT/include" \
+    -Wall -Wextra -Wno-unused-parameter -Wno-return-type-c-linkage \
+    -Wno-unused-function -Wno-unused-const-variable -Wno-unused-but-set-variable \
+    -Wno-nontrivial-memcall \
+    -Wl,-z,max-page-size=4096 -Wl,-z,common-page-size=4096 \
+    -L"$DEVLIB" \
+    -o "$OUT/light_hal_backend" \
+    "$ROOT/src/backend.cpp" "$ROOT/src/engine.cpp" \
+    -lc++ -llog -ldl -lm
+echo "[3/4] light_probe"
 "$CXX" "${CXXFLAGS[@]}" "${LDFLAGS[@]}" \
     -o "$OUT/light_probe" \
     "$ROOT/src/engine.cpp" "$ROOT/src/test_main.cpp" \
     -lc++ -llog -ldl -lm
-ls -l "$OUT/sensors.light.so" "$OUT/light_probe"
+echo "[4/4] frame_probe"
+CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang"
+"$CC" -O2 -o "$OUT/frame_probe" "$ROOT/tools/frame_probe.c"
+ls -l "$OUT/sensors.light.so" "$OUT/light_hal_backend" "$OUT/light_probe" "$OUT/frame_probe"
 readelf -d "$OUT/sensors.light.so" | grep NEEDED || true

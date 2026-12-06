@@ -1,0 +1,6 @@
+# 🐥 why are you here, there is nothing interesting here.
+service vendor-light-hal-backend /vendor/bin/hw/light_hal_backend
+    class core
+    user system
+    group system
+    seclabel u:r:hal_sensors_default:s0

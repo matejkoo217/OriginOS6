@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // SSC light-engine probe
 // For MIUI 14 vendor for Xiaomi 13, OriginOS6.
 #include <android/log.h>
