@@ -22,6 +22,14 @@ and saves new self-learned samples.
 * If no screen-off gesture is enabled (letters/swipes) **and** double-tap is
   off, the daemon writes `auto_resume=0`, ignores the input stream and does
   nothing at all.
+* `auto_resume` is re-asserted at startup, because it is a module parameter and
+  drops back to `0` on every `vts_bridge` reload — without it the IC is not
+  revived while the panel is off and gestures silently stop working.
+* A resume is an **IC system reset that drops every held finger**, so the daemon
+  only asks for one on the **screen-off edge**, never on every poll tick.
+* Every wake (`tap` / `swipe_up`) opens a **2 s quiet window** in which resume
+  writes are dropped, so a reset cannot eat the very tap that is waking the
+  phone.
 * Every action is checked against vivo switch before it runs
   (`action c: suppressed (vivo setting off)`). the switches are captured as a
   set when the panel locks.
@@ -39,6 +47,8 @@ and saves new self-learned samples.
 | `e` | `am start -a android.intent.action.VIEW -d https://www.google.com` |
 | `o` | QQ launcher |
 | `w` | WeChat launcher |
+| `tap` (single) | shows the AOD |
+| `tap` (double) | wake |
 | `swipe_up` | wake |
 | `swipe_down` | vivo secure camera over the lockscreen |
 

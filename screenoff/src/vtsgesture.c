@@ -27,6 +27,9 @@
 #include <math.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <stddef.h>
 #include <sys/system_properties.h>
 #include <linux/input.h>
 #include <poll.h>
@@ -124,6 +127,7 @@ static int make_sig(const struct stroke *s, unsigned char out[SIGLEN])
 	}
 	return 0;
 }
+//🐥
 static void sig_reverse(const unsigned char *in, unsigned char *out)
 {
 	int i;
@@ -353,6 +357,7 @@ static const struct gate gates[] = {
 	{ "swipe_up", "system", "bbk_screen_disable_to_unlock_setting", 1, 1, 0 },
 	{ "swipe_down", "system", "bbk_quick_open_camera_setting", 1, 1, 1 },
 	{ "tap", "secure", "double_tap_to_wake", 0, 1, 0 },
+	{ "tap_aod", "system", "single_tap_aod", 1, 0, 0 },
 };
 #define NGATES (sizeof(gates) / sizeof(gates[0]))
 static int g_allowed[NGATES];
@@ -411,8 +416,12 @@ static void kobj_write(const char *path, const char *val)
 	}
 }
 static volatile int g_active = -1, g_letters, g_dt2w;
+static int g_tap_delay_ms = 0;
 static int screen_is_off(void);
-
+static long long now_ms(void);
+static void resume_request(const char *why);
+static void wake_started(void);
+static volatile int g_screen_off_last = -1;
 static volatile sig_atomic_t g_wake;
 
 static void sigusr1(int sig)
@@ -433,6 +442,11 @@ static void gating_refresh(void)
 	}
 	master = dump_get(dump, "bbk_smart_wakeup");
 	dt2w = setting_int("secure", "double_tap_to_wake", -1);
+	{
+		int d = setting_int("secure", "single_tap_aod_delay", -1);
+		if (d >= 0 && d <= 600)
+			g_tap_delay_ms = d;
+	}
 	if (dt2w < 0) {
 		free(dump);
 		return;
@@ -440,6 +454,11 @@ static void gating_refresh(void)
 	for (i = 0; i < NGATES; i++) {
 		if (!strcmp(gates[i].ns, "secure"))
 			continue;
+		if (!strcmp(gates[i].label, "tap_aod")) {
+			g_allowed[i] = 1;
+			letters = 1;
+			continue;
+		}
 		g_allowed[i] = dump_get(dump, gates[i].key) == 1;
 		if (gates[i].master && g_allowed[i])
 			letters = 1;
@@ -460,8 +479,15 @@ static void gating_refresh(void)
 		       active ? "on" : "off", letters, dt2w, master);
 		fflush(stdout);
 	}
-	if (active && screen_is_off())
-		kobj_write("/sys/touchscreen/resume", "1");
+	if (active) {
+		int off = 0;
+		off = screen_is_off();
+		if (off && g_screen_off_last != 1)
+			resume_request("screen-off edge");
+		g_screen_off_last = off;
+	} else {
+		g_screen_off_last = screen_is_off();
+	}
 }
 struct action {
 	const char *label;
@@ -480,17 +506,19 @@ static void *screen_watch(void *arg)
 {
 	const prop_info *pi;
 	uint32_t serial, new_serial;
-	int i;
 	(void)arg;
 	pi = __system_property_find("debug.tracing.screen_state");
-	for (i = 0; !pi && i < 30; i++) {
+	while (!pi) {
 		sleep(1);
 		pi = __system_property_find("debug.tracing.screen_state");
 	}
-	if (!pi)
-		return NULL;
 	sleep(5);
 	gating_refresh();
+	{
+		char cur[PROP_VALUE_MAX] = "";
+		__system_property_get("debug.tracing.screen_state", cur);
+		kobj_write("/sys/lcm/screen_on", cur[0] == '2' ? "1" : "0");
+	}
 	serial = __system_property_serial(pi);
 	for (;;) {
 		char val[PROP_VALUE_MAX] = "";
@@ -500,6 +528,7 @@ static void *screen_watch(void *arg)
 		__system_property_get("debug.tracing.screen_state", val);
 		printf("screen state -> %s\n", val);
 		fflush(stdout);
+		kobj_write("/sys/lcm/screen_on", val[0] == '2' ? "1" : "0");
 		gating_refresh();
 	{
 		int gate_wait;
@@ -509,7 +538,7 @@ static void *screen_watch(void *arg)
 		}
 		if (g_active < 0) {
 			kobj_write("/sys/module/vts_bridge/parameters/auto_resume", "1");
-			kobj_write("/sys/touchscreen/resume", "1");
+			resume_request("gate unknown");
 		}
 	}
 	}
@@ -527,6 +556,7 @@ static void act(const char *name)
 	if (g && g->wake) {
 		printf("action %s: wake\n", name);
 		fflush(stdout);
+		wake_started();
 		run_cmd("input keyevent KEYCODE_WAKEUP");
 		if (!g->lockscreen) {
 			run_cmd("wm dismiss-keyguard");
@@ -556,6 +586,21 @@ static long long now_ms(void)
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static long long g_resume_suppress_until;
+static void wake_started(void)
+{
+	g_resume_suppress_until = now_ms() + 2000;
+}
+static void resume_request(const char *why)
+{
+	long long left = g_resume_suppress_until - now_ms();
+	if (left > 0) {
+		printf("resume suppressed (%s, %lld ms left in wake window)\n", why, left);
+		fflush(stdout);
+		return;
+	}
+	kobj_write("/sys/touchscreen/resume", "1");
 }
 static int screen_is_off(void)
 {
@@ -591,6 +636,8 @@ static int tap_geometry(const struct stroke *s, float *cx, float *cy)
 		return 0;
 	return (x1 - x0) <= 500.0f && (y1 - y0) <= 500.0f;
 }
+static int g_tap_pending;
+static long long g_tap_pending_ms;
 static void handle_tap(float cx, float cy)
 {
 	static long long tap_ms;
@@ -600,9 +647,11 @@ static void handle_tap(float cx, float cy)
 	if (tap_valid && t - tap_ms <= 600 &&
 	    fabsf(cx - tap_x) <= 700.0f && fabsf(cy - tap_y) <= 700.0f) {
 		tap_valid = 0;
+		g_tap_pending = 0;
 		if (action_allowed("tap")) {
 			printf("double tap -> wake\n");
 			fflush(stdout);
+			wake_started();
 			run_cmd("input keyevent KEYCODE_WAKEUP");
 		} else {
 			printf("double tap: suppressed (setting off)\n");
@@ -614,6 +663,8 @@ static void handle_tap(float cx, float cy)
 	tap_ms = t;
 	tap_x = cx;
 	tap_y = cy;
+	g_tap_pending = 1;
+	g_tap_pending_ms = t;
 }
 struct swipe_rule {
 	float vert, aspect, straight, net;
@@ -834,6 +885,50 @@ static int stroke_big_enough(const struct stroke *s)
 	}
 	return path >= 2000.0f && (x1 - x0 >= 1200.0f || y1 - y0 >= 1200.0f);
 }
+static int proximity_covered(void);
+static void aod_show(void)
+{
+	int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	struct sockaddr_un sa;
+	socklen_t len;
+	ssize_t n;
+	if (fd < 0)
+		return;
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	sa.sun_path[0] = 0;
+	strncpy(sa.sun_path + 1, "move_hal", sizeof(sa.sun_path) - 2);
+	len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + strlen("move_hal"));
+	n = sendto(fd, "move", 4, 0, (struct sockaddr *)&sa, len);
+	if (n != 4) {
+		printf("single tap: move HAL socket send failed\n");
+		fflush(stdout);
+	}
+	close(fd);
+}
+static void single_tap_tick(void)
+{
+	if (!g_tap_pending)
+		return;
+	if (now_ms() - g_tap_pending_ms < g_tap_delay_ms)
+		return;
+	g_tap_pending = 0;
+	if (!screen_is_off())
+		return;
+	if (proximity_covered()) {
+		printf("single tap: suppressed (proximity covered)\n");
+		fflush(stdout);
+		return;
+	}
+	if (!action_allowed("tap_aod")) {
+		printf("single tap: suppressed (setting off)\n");
+		fflush(stdout);
+		return;
+	}
+	printf("single tap -> aod\n");
+	fflush(stdout);
+	aod_show();
+}
 static int proximity_covered(void)
 {
 	char buf[16];
@@ -1005,9 +1100,16 @@ int main(int argc, char **argv)
 		}
 	}
 	gating_refresh();
+	if (g_active == 1)
+		kobj_write("/sys/module/vts_bridge/parameters/auto_resume", "1");
+	{
+		pthread_t watch_th;
+		if (pthread_create(&watch_th, NULL, screen_watch, NULL) == 0)
+			pthread_detach(watch_th);
+	}
 	if (enrol_mode || swipe_cal_mode) {
 		kobj_write("/sys/module/vts_bridge/parameters/auto_resume", "1");
-		kobj_write("/sys/touchscreen/resume", "1");
+		resume_request("startup");
 	} else {
 		char pidbuf[16];
 
@@ -1048,6 +1150,7 @@ int main(int argc, char **argv)
 		}
 		return 0;
 	}
+	//🐥
 	if (list_mode) {
 		int i;
 
@@ -1081,12 +1184,20 @@ int main(int argc, char **argv)
 	{
 		struct pollfd pfd = { .fd = fd, .events = POLLIN };
 		long long last_gate = now_ms();
-
 		for (;;) {
 			struct input_event ev;
 			ssize_t n;
-			int pr = poll(&pfd, 1, 5000);
+			int timeout = 5000;
+			single_tap_tick();
+			if (g_tap_pending) {
+				long long rem = g_tap_delay_ms - (now_ms() - g_tap_pending_ms);
 
+				if (rem < 0)
+					rem = 0;
+				if (rem < timeout)
+					timeout = (int)rem;
+			}
+			int pr = poll(&pfd, 1, timeout);
 			if (pr < 0) {
 				if (errno == EINTR) {
 					if (g_wake) {
@@ -1154,8 +1265,7 @@ int main(int argc, char **argv)
 				if (s.active && s.n > 0 && off && !enrol_mode)
 					tap = tap_geometry(&s, &cx, &cy);
 				if (tap) {
-					if (g_dt2w)
-						handle_tap(cx, cy);
+					handle_tap(cx, cy);
 				} else if (s.active && s.n > 3 &&
 					   (enrol_mode || (off && g_letters))) {
 					handle_stroke(&s, enrol, tpl, ntpl);

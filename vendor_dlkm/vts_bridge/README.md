@@ -14,6 +14,9 @@ driven by the MIUI `fts_touch_spi` so the nodes dont exist.. so `vts_bridge` pro
 | `gesture_point`, `gesture_time_stamp`, `imei_ctl`, `gesture_points` | 0666 | int storage + log |
 | `gesture_switch`, `gesture_switch_export`, `gesture_letter_switch`, `gesture_sign_switch`, `swipe_switch`, `finger_gesture_switch` | 0666 | int storage + log |
 | `dclick_switch`, `dclick_simulate_switch`, `edge_suppress_switch`, `gloves_mode_switch`, `calling_switch`, `interrupt_enable`, `lcd_state_set`, `screen_clock_point`, `screen_clock_support`, `user_defined_gesture_enable`, `sensor_rx_tx` | 0666 | int storage + log |
+| `resume` | 0664 | **destructive**: runs the FTS `resume_work` → IC system reset + `release all touches` (see below) |
+| `proximity` | 0444 | last `vts_proximity` |
+| `watcher_pid` | 0644 | PID signalled with `SIGUSR1` whenever vivo writes `vts_lcd` |
 
 ### `/sys/class/vts/vivo_ts`
 
@@ -28,6 +31,18 @@ driven by the MIUI `fts_touch_spi` so the nodes dont exist.. so `vts_bridge` pro
 | `status/game_mode` | last `vts_game_mode` / `GAME_IN` / `GAME_OUT` |
 | `status/lcd_on` | last `vts_lcd` |
 | `status/finger_up`, `status/fingerprint` | `0` |
+
+## Resume, and the panel-off keepalive
+| parameter | default | meaning |
+|---|---|---|
+| `force_resume` | `0` | allow the resume even when the IC is not suspended (old behaviour) |
+| `quiet_ms` | `2000` | minimum gap between two destructive resumes (kills reset bursts) |
+| `keepalive_ms` | `2000` | while the panel is off, revive the IC **only if it suspended**; re-arms itself |
+| `auto_resume` | `0` | enables the keepalive loop. |
+
+`resume` is skipped when `fts_ts_data + 0x2d0` (the driver's sleep gate byte, non-zero = suspended)
+says the IC is awake, and the writer (`comm:pid`) is logged either way. The keepalive exists because
+the MIUI driver re-suspends the IC on its own ~2 s after a resume.
 
 ## Game mode
 

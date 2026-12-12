@@ -4,6 +4,7 @@
 #include <linux/err.h>
 #include <linux/fs.h>
 #include <linux/init.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kobject.h>
 #include <linux/kprobes.h>
@@ -17,7 +18,6 @@
 #include <linux/workqueue.h>
 
 #define DRV_NAME "vts_bridge"
-
 MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 
 static int vb_read_file(const char *path, char *buf, size_t len)
@@ -80,6 +80,26 @@ static int vb_pn_pre(struct kprobe *p, struct pt_regs *regs)
 }
 static void *vb_fts_resume_work;
 static int vb_resume_ret = -ENOSYS;
+#define VB_GATE_OFF 0x2d0
+#define VB_RESUME_WORK_OFF 0x78
+static bool vb_force_resume;
+module_param_named(force_resume, vb_force_resume, bool, 0644);
+MODULE_PARM_DESC(force_resume, "allow a destructive fts resume while the IC is already active (default 0)");
+static unsigned int vb_quiet_ms = 2000;
+module_param_named(quiet_ms, vb_quiet_ms, uint, 0644);
+MODULE_PARM_DESC(quiet_ms, "minimum ms between destructive fts resumes (default 2000)");
+static unsigned long vb_last_resume;
+static bool vb_in_quiet(void)
+{
+	return vb_quiet_ms && vb_last_resume &&
+	       time_before(jiffies, vb_last_resume + msecs_to_jiffies(vb_quiet_ms));
+}
+static int vb_ic_suspended(void)
+{
+	if (!vb_fts_data)
+		return -1;
+	return READ_ONCE(*(u8 *)((char *)vb_fts_data + VB_GATE_OFF)) ? 1 : 0;
+}
 static __attribute__((no_sanitize("cfi"))) int vb_call_resume_work(void *w)
 {
 	int (*fn)(void *) = vb_fts_resume_work;
@@ -103,8 +123,22 @@ static ssize_t resume_store(struct kobject *kobj, struct kobj_attribute *attr, c
 	if (!vb_fts_data || !vb_fts_resume_work)
 		return -ENOSYS;
 	if (v) {
-		WRITE_ONCE(*(u32 *)((char *)vb_fts_data + 0x2d0), 0);
-		vb_resume_ret = vb_call_resume_work((char *)vb_fts_data + 0x78);
+		int gate = vb_ic_suspended();
+		if (vb_in_quiet()) {
+			pr_info(DRV_NAME ": resume quiet (%ums since last reset, writer %s:%d)\n",
+				vb_quiet_ms, current->comm, current->pid);
+			return count;
+		}
+		if (gate == 0 && !vb_force_resume) {
+			pr_info(DRV_NAME ": resume skipped: IC already active (writer %s:%d)\n",
+				current->comm, current->pid);
+			return count;
+		}
+		pr_info(DRV_NAME ": resume by %s:%d gate=%d\n",
+			current->comm, current->pid, gate);
+		WRITE_ONCE(*(u32 *)((char *)vb_fts_data + VB_GATE_OFF), 0);
+		vb_resume_ret = vb_call_resume_work((char *)vb_fts_data + VB_RESUME_WORK_OFF);
+		vb_last_resume = jiffies;
 		pr_info(DRV_NAME ": resume work -> %d\n", vb_resume_ret);
 	}
 	return count;
@@ -138,17 +172,31 @@ static struct kobj_attribute watcher_pid_attr = __ATTR(watcher_pid, 0644, watche
 static bool vb_auto_resume;
 module_param_named(auto_resume, vb_auto_resume, bool, 0644);
 MODULE_PARM_DESC(auto_resume, "keep the touch IC scanning while the panel is off");
+static unsigned int vb_keepalive_ms = 2000;
+module_param_named(keepalive_ms, vb_keepalive_ms, uint, 0644);
+MODULE_PARM_DESC(keepalive_ms, "while the panel is off, revive the IC if it suspended (default 2000)");
 static struct delayed_work vb_keep_scan_work;
+static void vb_keep_scan_rearm(void);
 static void vb_keep_scan_fn(struct work_struct *work)
 {
 	u32 gate;
-	if (!vb_fts_data || !vb_fts_resume_work)
+	if (!vb_fts_data || !vb_fts_resume_work) {
+		vb_keep_scan_rearm();
 		return;
-	WRITE_ONCE(*(u32 *)((char *)vb_fts_data + 0x2d0), 0);
-	vb_resume_ret = vb_call_resume_work((char *)vb_fts_data + 0x78);
-	gate = READ_ONCE(*(u32 *)((char *)vb_fts_data + 0x2d0));
-	pr_info(DRV_NAME ": keep-scan resume=%d sleep_gate=%u\n",
-		vb_resume_ret, gate);
+	}
+	gate = vb_ic_suspended();
+	if (gate == 1 && !vb_in_quiet()) {
+		WRITE_ONCE(*(u32 *)((char *)vb_fts_data + VB_GATE_OFF), 0);
+		vb_resume_ret = vb_call_resume_work((char *)vb_fts_data + VB_RESUME_WORK_OFF);
+		vb_last_resume = jiffies;
+		pr_info(DRV_NAME ": keep-scan revived suspended IC (%d)\n", vb_resume_ret);
+	}
+	vb_keep_scan_rearm();
+}
+static void vb_keep_scan_rearm(void)
+{
+	if (vb_auto_resume && !vb_lcd_on && vb_keepalive_ms)
+		schedule_delayed_work(&vb_keep_scan_work, msecs_to_jiffies(vb_keepalive_ms));
 }
 static void vb_keep_scan_schedule_ms(const char *why, unsigned int ms)
 {
@@ -177,6 +225,7 @@ static ssize_t app_name_store(struct kobject *kobj, struct kobj_attribute *attr,
 	char *cmd, *name, *state;
 	size_t n = min(count, sizeof(tmp) - 1);
 	int v = 0;
+	int prev_lcd;
 	memcpy(tmp, buf, n);
 	tmp[n] = '\0';
 	strim(tmp);
@@ -195,6 +244,7 @@ static ssize_t app_name_store(struct kobject *kobj, struct kobj_attribute *attr,
 		name = "";
 	}
 	mutex_lock(&vb_lock);
+	prev_lcd = vb_lcd_on;
 	strscpy(vb_last_raw, raw, sizeof(vb_last_raw));
 	if (!strcmp(cmd, "vts_lcd"))
 		vb_lcd_on = v ? 1 : 0;
@@ -206,6 +256,9 @@ static ssize_t app_name_store(struct kobject *kobj, struct kobj_attribute *attr,
 		vb_game_mode = v ? 1 : 0;
 	mutex_unlock(&vb_lock);
 	if (!strcmp(cmd, "vts_lcd")) {
+		if (prev_lcd != vb_lcd_on)
+			pr_info(DRV_NAME ": vts_lcd %d -> %d (writer %s:%d)\n",
+				prev_lcd, vb_lcd_on, current->comm, current->pid);
 		if (!v)
 			vb_keep_scan_schedule("screen off");
 		else
