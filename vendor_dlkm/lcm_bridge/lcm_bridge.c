@@ -1,28 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// It heavily depends on midisp so its not easily reusable for other phones but thats life. 🐥
+/*
+ * Unified display ownership:
+ *   SDR brightness  - framework only (SF -> composer -> panel0-backlight).  This
+ *                     file never rescales or restores the DBV.
+ *   HDR brightness  - display driver only (DRM DSPP HSIC -> clone x2.26, no HBM).
+ *                     No kprobes: nothing observes or rewrites the DBV here.
+ *   HBM             - Xiaomi's libmiBrightness/displayfeature HAL owns it. We dont
+ *                     write mi_disp feature 1/22; oled_hbm / lcm_sre / bl_level are
+ *                     store-only stubs for the vivo HAL (value + .events only).
+ */
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kobject.h>
+#include <linux/leds.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/uidgid.h>
-#include <linux/workqueue.h>
-/*
- * Vivo drives its sunlight/peak (global HBM) brightness by writing an
- * integer mode to /sys/lcm/oled_hbm (VivoPeakController):
- *
- *   24 PEAK_V1_ON   25 PEAK_V1_OFF
- *   26 PEAK_V2_ON   27 PEAK_V2_OFF
- *   0x20000000|level  peak V2 AP-dimming ramp (0 = off, 255 = max)
- *
- * fuxi's panel knows nothing about these; its HBM is mi_display feature
- * 1 (hbm, 0/1) exposed through the disp_param sysfs node.  Forward the
- * modes so the panel actually switches into HBM.
- */
+
 #define MI_DISP_DIR	"/sys/class/mi_display/disp-DSI-0"
 #define MI_DISP_PARAM_PATH	MI_DISP_DIR "/disp_param"
 #define MI_DISP_FPS_PATH MI_DISP_DIR "/dynamic_fps"
@@ -33,103 +33,52 @@
 #define MI_BACKLIGHT_DIR	"/sys/class/backlight/panel0-backlight"
 #define MI_BACKLIGHT_BRIGHTNESS	MI_BACKLIGHT_DIR "/brightness"
 #define MI_BACKLIGHT_MAX	MI_BACKLIGHT_DIR "/max_brightness"
-static bool bl_bridge = true;
-module_param(bl_bridge, bool, 0644);
-MODULE_PARM_DESC(bl_bridge, "forward /sys/lcm/bl_level to the real panel backlight (default: 1)");
-static bool fps_bridge = true;
-module_param(fps_bridge, bool, 0644);
-MODULE_PARM_DESC(fps_bridge, "derive ltpo_mode's ltpo_min_fps from the panel refresh-rate list (default: 1)");
+
 static int high_te = 240;
 module_param(high_te, int, 0644);
 MODULE_PARM_DESC(high_te, "max TE rate reported in ltpo_mode (240 = vivo contract, 0 = derive from the measured TE, ~121 on fuxi)");
 static bool dimming_bridge = true;
 module_param(dimming_bridge, bool, 0644);
-MODULE_PARM_DESC(dimming_bridge, "forward /sys/lcm/dimming_speed to mi_disp feature 0 (dimming on/off) (default: 1)");
-static bool aod_carry = true;
-module_param(aod_carry, bool, 0644);
-MODULE_PARM_DESC(aod_carry, "carry the last awake backlight into the AOD after screen-off (default: 1)");
-static int aod_carry_max = 2047;
-module_param(aod_carry_max, int, 0644);
-MODULE_PARM_DESC(aod_carry_max, "upper clamp for the carried AOD backlight (default: 2047)");
-#define AOD_LEVEL_MIN 21
-#define AOD_LEVEL_MAX 30
-#define AOD_CARRY_POLL_MS 250
-#define AOD_CARRY_ARM_MS 10000
-static bool aod_carry_active;
-static int aod_last_awake;
-static int aod_carried;
-static int aod_low_cnt;
-static unsigned long aod_arm_until;
-static void aod_carry_work_fn(struct work_struct *work);
-static DECLARE_DELAYED_WORK(aod_carry_work, aod_carry_work_fn);
-/*
- * AOD bridge (vivo contract -> mi_disp).
- *
- * vivo's AOD state machine (donor vivo_display.ko) is sysfs driven: it turns
- * /sys/lcm/aod_disp_info tokens into panel AOD command sets.  The fuxi panel
- * has no such command sets; its AOD lives in mi_disp's doze machinery, which
- * is reachable from the kernel only through the disp_param feature interface
- * (same mechanism this module already uses for HBM):
- *
- *   feature 3  doze_brightness : 0 = normal/off, 1 = doze HBM, 2 = doze LBM
- *                                (accepted only while the panel is in AOD)
- *   feature 16 aod_to_normal   : 1 = leave AOD/low-power (dsi_panel_set_nolp,
- *                                i.e. DSI_CMD_SET_NOLP) - fuxi's equivalent of
- *                                vivo's AOD exit.
- *
- * Mapping used by this bridge (values are logged so they can be verified
- * against the panel; nothing is invented):
- *   partial_aod_show=1                   -> feature 3 = 2 (LBM, dim partial AOD)
- *   partial_aod_show=0                   -> feature 3 = 1 (HBM)
- *   aod_bl_level=0                       -> feature 3 = 0 (AOD brightness off)
- *   aod_bl_level>0                       -> feature 3 = 2 (LBM)
- *
- * NOT translated on purpose (v1):
- *   keyguard_aod_show / full_aod_on.  Driving feature 16 (aod_to_normal) from
- *   here was measured to break the framework's awake->AOD transition animation
- *   and to drop the display straight into doze-suspend, so the AOD enter/exit
- *   transition is left entirely to the framework; these tokens are logged.
- *   aod_1hz_enable / fp_1hz_enable / full_screen_enable have no verified fuxi
- *   equivalent and are only recorded.
- */
+MODULE_PARM_DESC(dimming_bridge, "forward /sys/lcm/dimming_speed to mi_disp feature 0 (bool, sysfs reads Y/N; default: Y)");
+static bool aod_bl_bridge = true;
+static int aod_bl_min = 60;
+module_param(aod_bl_min, int, 0644);
+MODULE_PARM_DESC(aod_bl_min, "drop aod_bl_level writes below this DBV (default: 60; NightPearl's 21/0 settings writes)");
+static int aod_bl_max = 1000;
+module_param(aod_bl_max, int, 0644);
+MODULE_PARM_DESC(aod_bl_max, "upper clamp for the forwarded AOD backlight (default: 1000, capped by panel max)");
+
 #define MI_FEAT_DIMMING 0
-#define MI_FEAT_DOZE_BRIGHTNESS 3
-#define MI_FEAT_AOD_TO_NORMAL 16
-#define MI_DOZE_OFF 0
-#define MI_DOZE_HBM 1
-#define MI_DOZE_LBM 2
-#define MI_DOZE_HBM_DBV_DEFAULT 243
-#define VIVO_PEAK_V1_ON 24
-#define VIVO_PEAK_V1_OFF 25
-#define VIVO_PEAK_V2_ON 26
-#define VIVO_PEAK_V2_OFF 27
-#define VIVO_PEAK_V2_DIMMING_BASE 0x20000000L
+/* read-only mirror of the displayfeature HAL's HBM state (this file never writes them) */
+#define MI_FEAT_HBM 1
+#define MI_FEAT_HBM_DBV 22
+#define MI_FEAT_DC_MODE 8
 #define LCM_BUF_MAX 256
-MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
+MODULE_IMPORT_NS("ANDROID_GKI_VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
+
 static struct kset *lcm_kset;
 static struct kset *lcm1_kset;
 static struct kset *fingerprint_kset;
 static struct kobject *lcm_event_kobj;
 static DEFINE_MUTEX(lcm_lock);
+static void lcm_emit_event(const char *node, const char *value);
 static int mi_disp_read_int(const char *path, int def);
 static int mi_disp_read_str(const char *path, char *out, size_t len);
 static int mi_write_int_file(const char *path, int val);
 static int drm_mode_fps(int *lo, int *hi);
 static int measured_max_te(void);
-static void lcm_apply_bl(char *str);
+static void lcm_apply_aod_bl(char *str);
 static void lcm_apply_dimming(char *str);
-
+static void lcm_apply_elec_sre(char *str, const char *node);
 /*
- * Vivo's display stack (VivoLcmUtils / SmoothBrightnessManager /
- * HighBrightnessManager) identifies the panel by reading this node and then
- * matching it against the "panel_name" entries in the /system/etc/LcmConfig
- * json files.  Report the panel mi_disp actually has (m3_38_0c_0a on fuxi)
- * instead of pretending to be the vivo PD2243 - a matching LcmConfig has to be
- * shipped for the real panel; the PD2243 file does not describe it.
- *
- * panel_name_val is a userspace override only: empty means "read mi_disp now".
+ * Vivo's display stack identifies the panel by reading this node and matching it
+ * against the "panel_name" entries of the /system/etc/LcmConfig json files
+ * (LcmMapNit.json / LcmMapNit_16k.json / XdrBrightnessConfig.json) and the
+ * /vendor/etc/vivo_display/disp_3dlut_<name>.json LUT.
  */
-static char panel_name_val[LCM_BUF_MAX] = "";
+#define FUXI_PANEL_NAME "mdss_dsi_m3_38_0c_0a_dsc_cmd"
+#define VIVO_PANEL_NAME "mdss_dsi_pd2243_amb678bu01_s6e3hc4_wqhd_cmd panel"
+static char panel_name_val[LCM_BUF_MAX] = FUXI_PANEL_NAME;
 static char ltpo_mode_val[LCM_BUF_MAX] = "high_te=240,ltpo_min_fps=60";
 static char ltpo_cmd_val[LCM_BUF_MAX] = "";
 static char hbm_max_brightness_val[LCM_BUF_MAX] = "";
@@ -137,13 +86,18 @@ static char panel_info_val[LCM_BUF_MAX] = "local_hbm=true";
 // having 2x support_full_screen isnt bug, its deliberate fix, not sure how its done on origin os 7,
 // but here nightpearl only accepts 1-3 as enabled, but SF uses 4 for ltpo refresh change that makes 
 // aod refresh rate be 60 becouse we set ltpo_min_fps instead of 120 on 1-3.
+// support_bl_change is rewritten by the aod_bl_bridge param (default Y = on):
+// 1 makes NightPearlUI use its own AOD nit ladder (k5.a -> a6.l0 -> aod_bl_level).
 static char aod_disp_info_val[LCM_BUF_MAX] =
-	"support_1hz=0,aod_brightness=21,support_video_aod=0,"
-	"support_full_screen=3,support_full_screen=4,fp_1hz_enable=0," 
-	"full_screen_enable=0";
+	"support_1hz=0,aod_brightness=21,aod_high_brightness=243,"
+	"aod_low_brightness=21,support_video_aod=0,"
+	"support_full_screen=3,support_full_screen=4,fp_1hz_enable=0,"
+	"full_screen_enable=0,support_bl_change=1";
 static char oled_hbm_val[LCM_BUF_MAX] = "0";
 static char bl_level_val[LCM_BUF_MAX] = "0";
 static char aod_bl_level_val[LCM_BUF_MAX] = "0";
+static int screen_on;
+static char screen_on_val[LCM_BUF_MAX] = "0";
 static char dimming_speed_val[LCM_BUF_MAX] = "60";
 static char colour_gamut_val[LCM_BUF_MAX] = "0";
 static char hdr10p_bl_remap_val[LCM_BUF_MAX] = "0";
@@ -232,6 +186,26 @@ static ssize_t lcm_store_kv(const char *buf, size_t count, char *val, size_t siz
 	mutex_unlock(&lcm_lock);
 	return count;
 }
+static int aod_bl_bridge_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+	if (ret)
+		return ret;
+	mutex_lock(&lcm_lock);
+	kv_set(aod_disp_info_val, sizeof(aod_disp_info_val),
+	       "support_bl_change", sizeof("support_bl_change") - 1,
+	       aod_bl_bridge ? "1" : "0", 1);
+	mutex_unlock(&lcm_lock);
+	pr_info("lcm_bridge: aod_bl_bridge=%d (restart com.vivo.nightpearl to apply)\n",
+		aod_bl_bridge);
+	return 0;
+}
+static const struct kernel_param_ops aod_bl_bridge_ops = {
+	.set = aod_bl_bridge_set,
+	.get = param_get_bool,
+};
+module_param_cb(aod_bl_bridge, &aod_bl_bridge_ops, &aod_bl_bridge, 0644);
+MODULE_PARM_DESC(aod_bl_bridge, "forward /sys/lcm/aod_bl_level and advertise support_bl_change=1 (bool, sysfs reads Y/N; default: Y)");
 #define LCM_RW_ATTR(_pfx, _name, _val)						\
 static ssize_t _pfx##_show(struct kobject *kobj,				\
 			   struct kobj_attribute *attr, char *buf)		\
@@ -261,15 +235,6 @@ static ssize_t _pfx##_store(struct kobject *kobj,				\
 }										\
 static struct kobj_attribute _pfx##_attr =					\
 	__ATTR(_name, 0660, _pfx##_show, _pfx##_store)
-
-#define LCM_RO_ATTR(_pfx, _name, _val)						\
-static ssize_t _pfx##_show(struct kobject *kobj,				\
-			   struct kobj_attribute *attr, char *buf)		\
-{										\
-	return lcm_show(buf, _val);						\
-}										\
-static struct kobj_attribute _pfx##_attr =					\
-	__ATTR(_name, 0444, _pfx##_show, NULL)
 
 static ssize_t panel_name_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
@@ -329,7 +294,7 @@ static ssize_t ltpo_mode_report(char *buf, const char *fallback)
 {
 	char val[LCM_BUF_MAX];
 	int lo, hi, te;
-	if (!fps_bridge || drm_mode_fps(&lo, &hi))
+	if (drm_mode_fps(&lo, &hi))
 		return lcm_show(buf, fallback);
 	te = high_te;
 	if (te <= 0) {
@@ -351,28 +316,22 @@ static ssize_t ltpo_mode_store(struct kobject *kobj, struct kobj_attribute *attr
 	mutex_lock(&lcm_lock);
 	strscpy(req, ltpo_cmd_val, sizeof(req));
 	mutex_unlock(&lcm_lock);
-	pr_info("lcm_bridge: ltpo_mode request '%s' recorded (panel rates are read-only)\n",
-		req);
+	pr_info("lcm_bridge: ltpo_mode request '%s' recorded (panel rates are read-only)\n", req);
 	return ret;
 }
 static struct kobj_attribute ltpo_mode_attr = __ATTR(ltpo_mode, 0660, ltpo_mode_show, ltpo_mode_store);
 static void mi_disp_set_feature(int id, int val);
-static void lcm_apply_aod_info(const char *merged);
-static void lcm_apply_aod_bl(char *str);
-static void lcm_apply_doze_class(int cls);
 LCM_RW_KV_ATTR(panel_info, panel_info, panel_info_val);
 static ssize_t bl_level_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	return lcm_show(buf, bl_level_val);
 }
-
 static ssize_t bl_level_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
 {
 	ssize_t ret = lcm_store(buf, count, bl_level_val, sizeof(bl_level_val));
-	lcm_apply_bl(bl_level_val);
+	lcm_emit_event("bl_level", bl_level_val);
 	return ret;
 }
-
 static struct kobj_attribute bl_level_attr = __ATTR(bl_level, 0660, bl_level_show, bl_level_store);
 static ssize_t aod_disp_info_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
@@ -380,11 +339,8 @@ static ssize_t aod_disp_info_show(struct kobject *kobj, struct kobj_attribute *a
 }
 static ssize_t aod_disp_info_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
 {
-	lcm_store_kv(buf, count, aod_disp_info_val, sizeof(aod_disp_info_val));
-	lcm_apply_aod_info(aod_disp_info_val);
-	return count;
+	return lcm_store_kv(buf, count, aod_disp_info_val, sizeof(aod_disp_info_val));
 }
-
 static struct kobj_attribute aod_disp_info_attr = __ATTR(aod_disp_info, 0660, aod_disp_info_show, aod_disp_info_store);
 
 static ssize_t aod_bl_level_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
@@ -394,29 +350,48 @@ static ssize_t aod_bl_level_show(struct kobject *kobj, struct kobj_attribute *at
 
 static ssize_t aod_bl_level_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
 {
-	ssize_t ret = lcm_store(buf, count, aod_bl_level_val,
-				sizeof(aod_bl_level_val));
-
+	ssize_t ret = lcm_store(buf, count, aod_bl_level_val, sizeof(aod_bl_level_val));
 	lcm_apply_aod_bl(aod_bl_level_val);
 	return ret;
 }
 static struct kobj_attribute aod_bl_level_attr = __ATTR(aod_bl_level, 0660, aod_bl_level_show, aod_bl_level_store);
+static ssize_t screen_on_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return lcm_show(buf, screen_on_val);
+}
+static ssize_t screen_on_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	ssize_t ret = lcm_store(buf, count, screen_on_val, sizeof(screen_on_val));
+	int v;
+	if (kstrtoint(strim(screen_on_val), 10, &v))
+		return ret;
+	screen_on = v ? 1 : 0;
+	return ret;
+}
+static struct kobj_attribute screen_on_attr = __ATTR(screen_on, 0660, screen_on_show, screen_on_store);
 static ssize_t dimming_speed_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	return lcm_show(buf, dimming_speed_val);
 }
 static ssize_t dimming_speed_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
 {
-	ssize_t ret = lcm_store(buf, count, dimming_speed_val,
-				sizeof(dimming_speed_val));
+	ssize_t ret = lcm_store(buf, count, dimming_speed_val, sizeof(dimming_speed_val));
 	lcm_apply_dimming(dimming_speed_val);
 	return ret;
 }
 //lazy to hide more easter eggs
-static struct kobj_attribute dimming_speed_attr =
-	__ATTR(dimming_speed, 0660, dimming_speed_show, dimming_speed_store);
+static struct kobj_attribute dimming_speed_attr = __ATTR(dimming_speed, 0660, dimming_speed_show, dimming_speed_store);
 LCM_RW_ATTR(colour_gamut, colour_gamut, colour_gamut_val);
-LCM_RW_ATTR(hdr10p_bl_remap, hdr10p_bl_remap, hdr10p_bl_remap_val);
+static ssize_t hdr10p_bl_remap_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return lcm_show(buf, hdr10p_bl_remap_val);
+}
+static ssize_t hdr10p_bl_remap_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	return lcm_store(buf, count, hdr10p_bl_remap_val, sizeof(hdr10p_bl_remap_val));
+}
+static struct kobj_attribute hdr10p_bl_remap_attr =
+	__ATTR(hdr10p_bl_remap, 0660, hdr10p_bl_remap_show, hdr10p_bl_remap_store);
 LCM_RW_KV_ATTR(error_info, error_info, error_info_val);
 static ssize_t lcm_id_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
@@ -471,24 +446,33 @@ static int mi_write_int_file(const char *path, int val)
 
 	return 0;
 }
-static void lcm_apply_bl(char *str)
+static void lcm_apply_aod_bl(char *str)
 {
-	int level, max;
-	if (!bl_bridge)
+	int level, max, lo, hi;
+	if (!aod_bl_bridge)
 		return;
 	if (kstrtoint(strim(str), 10, &level))
 		return;
-	if (level <= 0) {
-		pr_info("lcm_bridge: bl_level 0 not forwarded (framework owns off)\n");
+	lo = aod_bl_min > 0 ? aod_bl_min : 0;
+	hi = aod_bl_max > 0 ? aod_bl_max : 4095;
+	max = mi_disp_read_int(MI_BACKLIGHT_MAX, 0);
+	if (max > 0 && hi > max)
+		hi = max;
+	if (hi < lo)
+		hi = lo;
+	if (level < lo) {
+		pr_info("lcm_bridge: aod_bl_level %d below aod_bl_min %d, not forwarded\n",
+			level, lo);
 		return;
 	}
-	max = mi_disp_read_int(MI_BACKLIGHT_MAX, 0);
-	if (max > 0 && level > max) {
-		pr_info("lcm_bridge: bl_level %d clamped to panel max %d\n",
-			level, max);
-		level = max;
+	if (screen_on) {
+		pr_info("lcm_bridge: aod_bl_level %d ignored while screen_on\n",
+			level);
+		return;
 	}
-	pr_info("lcm_bridge: bl_level -> backlight %d\n", level);
+	if (level > hi)
+		level = hi;
+	pr_info("lcm_bridge: aod_bl_level -> backlight %d\n", level);
 	mi_write_int_file(MI_BACKLIGHT_BRIGHTNESS, level);
 }
 static int mi_disp_read_int(const char *path, int def)
@@ -525,48 +509,6 @@ static int mi_disp_read_str(const char *path, char *out, size_t len)
 	out[n] = '\0';
 	strim(out);
 	return 0;
-}
-static void aod_carry_work_fn(struct work_struct *work)
-{
-	int bl, target;
-	if (!aod_carry_active)
-		return;
-	if (!aod_carry)
-		goto rearm;
-	bl = mi_disp_read_int(MI_BACKLIGHT_BRIGHTNESS, -1);
-	if (bl < 0)
-		goto rearm;
-	if (bl > AOD_LEVEL_MAX) {
-		if (bl != aod_carried && !time_before(jiffies, aod_arm_until)) {
-			aod_last_awake = bl;
-			aod_arm_until = 0;
-		}
-		aod_low_cnt = 0;
-		goto rearm;
-	}
-	if (aod_last_awake <= AOD_LEVEL_MAX) {
-		aod_low_cnt = 0;
-		goto rearm;
-	}
-	if (!time_before(jiffies, aod_arm_until)) {
-		aod_arm_until = jiffies + msecs_to_jiffies(AOD_CARRY_ARM_MS);
-		aod_low_cnt = 0;
-		pr_info("lcm_bridge: aod carry armed (awake %d)\n",
-			aod_last_awake);
-	}
-	if (++aod_low_cnt < 2)
-		goto rearm;
-	aod_low_cnt = 0;
-	target = clamp(aod_last_awake, AOD_LEVEL_MIN, aod_carry_max);
-	if (bl != target) {
-		pr_info("lcm_bridge: aod carry %d -> %d (awake %d)\n",
-			bl, target, aod_last_awake);
-		mi_write_int_file(MI_BACKLIGHT_BRIGHTNESS, target);
-		aod_carried = target;
-		aod_arm_until = jiffies + msecs_to_jiffies(AOD_CARRY_ARM_MS);
-	}
-rearm:
-	schedule_delayed_work(&aod_carry_work, msecs_to_jiffies(AOD_CARRY_POLL_MS));
 }
 static int drm_mode_fps(int *lo, int *hi)
 {
@@ -632,28 +574,11 @@ static int measured_max_te(void)
 	te = (int)(1000000000ULL / (u64)period);
 	return ((te + 5) / 10) * 10;
 }
-static void lcm_apply_peak(const char *str)
-{
-	long mode;
-	int hbm;
-	if (kstrtol(str, 10, &mode))
-		return;
-	if (mode == VIVO_PEAK_V1_ON || mode == VIVO_PEAK_V2_ON)
-		hbm = 1;
-	else if (mode == VIVO_PEAK_V1_OFF || mode == VIVO_PEAK_V2_OFF)
-		hbm = 0;
-	else if ((mode & VIVO_PEAK_V2_DIMMING_BASE) == VIVO_PEAK_V2_DIMMING_BASE)
-		hbm = (mode & 0x1ff) != 0;
-	else
-		return;
-	pr_info("lcm_bridge: oled_hbm %ld -> hbm %d\n", mode, hbm);
-	mi_disp_write(hbm ? "1 1" : "1 0");
-}
 static void mi_disp_set_feature(int id, int val)
 {
 	char cmd[32];
 	snprintf(cmd, sizeof(cmd), "%d %d", id, val);
-	pr_info("lcm_bridge: aod bridge -> feature %d = %d\n", id, val);
+	pr_info("lcm_bridge: disp feature %d = %d\n", id, val);
 	mi_disp_write(cmd);
 }
 static void lcm_apply_dimming(char *str)
@@ -667,91 +592,18 @@ static void lcm_apply_dimming(char *str)
 		speed, speed > 0);
 	mi_disp_set_feature(MI_FEAT_DIMMING, speed > 0 ? 1 : 0);
 }
-static int last_doze_class = -1;
-static void lcm_apply_doze_class(int cls)
+static void lcm_apply_elec_sre(char *str, const char *node)
 {
-	if (cls == last_doze_class)
+	int level;
+	if (kstrtoint(strim(str), 10, &level))
 		return;
-	last_doze_class = cls;
-	mi_disp_set_feature(MI_FEAT_DOZE_BRIGHTNESS, cls);
-}
-static int kv_get_int(const char *buf, const char *key, int *out)
-{
-	size_t klen = strlen(key);
-	const char *p = buf;
-	while (p && *p) {
-		const char *end = p;
-		while (*end && *end != ',' && *end != '\n' && *end != '\r' &&
-		       *end != ' ' && *end != '	')
-			end++;
-		if ((size_t)(end - p) > klen && !strncmp(p, key, klen) &&
-		    p[klen] == '=') {
-			char tmp[16];
-			size_t vlen = end - (p + klen + 1);
-			if (!vlen || vlen >= sizeof(tmp))
-				return -EINVAL;
-			memcpy(tmp, p + klen + 1, vlen);
-			tmp[vlen] = '\0';
-			return kstrtoint(tmp, 10, out);
-		}
-		p = *end ? end + 1 : end;
-		while (*p == ',' || *p == '\n' || *p == '\r' || *p == ' ' ||
-		       *p == '	')
-			p++;
-	}
-	return -ENOENT;
-}
-static void lcm_apply_aod_info(const char *merged)
-{
-	int show, full, partial, tmp;
-	if (!kv_get_int(merged, "keyguard_aod_show", &show))
-		pr_info("lcm_bridge: keyguard_aod_show = %d (logged only)\n", show);
-	if (!kv_get_int(merged, "full_aod_on", &full))
-		pr_info("lcm_bridge: full_aod_on = %d (logged only)\n", full);
-	if (!kv_get_int(merged, "partial_aod_show", &partial)) {
-		pr_info("lcm_bridge: partial aod = %d\n", partial);
-		lcm_apply_doze_class(partial ? MI_DOZE_LBM : MI_DOZE_HBM);
-	}
-	if (!kv_get_int(merged, "aod_1hz_enable", &tmp))
-		pr_info("lcm_bridge: aod_1hz_enable = %d (recorded only)\n", tmp);
-	if (!kv_get_int(merged, "fp_1hz_enable", &tmp))
-		pr_info("lcm_bridge: fp_1hz_enable = %d (recorded only)\n", tmp);
-	if (!kv_get_int(merged, "full_screen_enable", &tmp))
-		pr_info("lcm_bridge: full_screen_enable = %d (recorded only)\n",
-			tmp);
-}
-static void lcm_apply_aod_bl(char *str)
-{
-	char info[LCM_BUF_MAX];
-	int level, high, cls;
-	if (kstrtoint(strim(str), 10, &level) || level < 0)
-		return;
-	if (aod_carry) {
-		pr_info("lcm_bridge: aod_bl_level %d recorded (aod_carry owns the backlight)\n",
-			level);
-		return;
-	}
-	mutex_lock(&lcm_lock);
-	strncpy(info, aod_disp_info_val, sizeof(info) - 1);
-	info[sizeof(info) - 1] = '\0';
-	mutex_unlock(&lcm_lock);
-	if (kv_get_int(info, "aod_high_brightness", &high) || high <= 0)
-		high = MI_DOZE_HBM_DBV_DEFAULT;
-	if (level == 0)
-		cls = MI_DOZE_OFF;
-	else if (level >= high)
-		cls = MI_DOZE_HBM;
-	else
-		cls = MI_DOZE_LBM;
-	pr_info("lcm_bridge: aod_bl_level %d -> doze class %d (high=%d)\n",
-		level, cls, high);
-	lcm_apply_doze_class(cls);
+	pr_info("lcm_bridge: %s %d -> dc_mode %d\n", node, level, level > 0);
+	mi_disp_set_feature(MI_FEAT_DC_MODE, level > 0 ? 1 : 0);
 }
 static ssize_t oled_hbm_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	return lcm_show(buf, oled_hbm_val);
 }
-
 static ssize_t oled_hbm_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
 {
 	char value[LCM_BUF_MAX];
@@ -762,17 +614,13 @@ static ssize_t oled_hbm_store(struct kobject *kobj, struct kobj_attribute *attr,
 	value[sizeof(value) - 1] = '\0';
 	mutex_unlock(&lcm_lock);
 	lcm_emit_event("oled_hbm", value);
-	lcm_apply_peak(value);
 	return ret;
 }
-
 static struct kobj_attribute oled_hbm_attr = __ATTR(oled_hbm, 0660, oled_hbm_show, oled_hbm_store);
-
 static ssize_t hbm_notify_enable_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	return lcm_show(buf, hbm_notify_enable_val);
 }
-
 static ssize_t hbm_notify_enable_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
 {
 	char value[LCM_BUF_MAX];
@@ -803,15 +651,304 @@ static ssize_t lcm_fps_show(struct kobject *kobj,
 			  mi_disp_read_int(MI_DISP_FPS_PATH, 120));
 }
 static struct kobj_attribute lcm_fps_attr = __ATTR(lcm_fps, 0444, lcm_fps_show, NULL);
+static char dc_dimming_val[LCM_BUF_MAX] = "0";
+static int dc_dimming_applied = -1;
+static ssize_t dc_dimming_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return lcm_show(buf, dc_dimming_val);
+}
+static ssize_t dc_dimming_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	ssize_t ret = lcm_store(buf, count, dc_dimming_val, sizeof(dc_dimming_val));
+	int v;
+	if (kstrtoint(strim(dc_dimming_val), 10, &v))
+		return ret;
+	v = v ? 1 : 0;
+	if (v != dc_dimming_applied) {
+		dc_dimming_applied = v;
+		pr_info("lcm_bridge: dc_dimming -> feature %d = %d\n",
+			MI_FEAT_DC_MODE, v);
+		mi_disp_set_feature(MI_FEAT_DC_MODE, v);
+	}
+	return ret;
+}
+static struct kobj_attribute dc_dimming_attr = __ATTR(dc_dimming, 0660, dc_dimming_show, dc_dimming_store);
+static enum led_brightness lcd_backlight_get(struct led_classdev *cdev);
+static int lcd_backlight_set(struct led_classdev *cdev, enum led_brightness value);
+static bool lcd_led_registered;
+static struct led_classdev lcd_backlight_led = {
+	.name = "lcd-backlight",
+	.brightness_get = lcd_backlight_get,
+	.brightness_set_blocking = lcd_backlight_set,
+	.max_brightness = 4095,
+};
+static enum led_brightness lcd_backlight_get(struct led_classdev *cdev)
+{
+	return mi_disp_read_int(MI_BACKLIGHT_BRIGHTNESS, 0);
+}
+static int lcd_backlight_set(struct led_classdev *cdev,
+			     enum led_brightness value)
+{
+	return mi_write_int_file(MI_BACKLIGHT_BRIGHTNESS, value);
+}
+static char oled_hbm1_val[LCM_BUF_MAX] = "0";
+static char oled_ore_val[LCM_BUF_MAX] = "0";
+static char oled_ore1_val[LCM_BUF_MAX] = "0";
+static char bl_16k_enable_val[LCM_BUF_MAX] = "0";
+static char dre_enable_val[LCM_BUF_MAX] = "0";
+static char elec_sre_val[LCM_BUF_MAX] = "0";
+static char elec_sre1_val[LCM_BUF_MAX] = "0";
+static char extic_enable_val[LCM_BUF_MAX] = "0";
+static char imei_ctl_val[LCM_BUF_MAX] = "0";
+static char lcm_sre_val[LCM_BUF_MAX] = "0";
+static char lcm_sre1_val[LCM_BUF_MAX] = "0";
+static char lcm_sre_max_level_val[LCM_BUF_MAX] = "0";
+static char lcm_sre_max_level1_val[LCM_BUF_MAX] = "0";
+static char shutdown_flag_val[LCM_BUF_MAX] = "0";
+static char sre_enable_val[LCM_BUF_MAX] = "0";
+static char sre1_enable_val[LCM_BUF_MAX] = "0";
+static char vivo_esd_check_enable_val[LCM_BUF_MAX] = "0";
+static char vivo_esd_check_ps_val[LCM_BUF_MAX] = "0";
+static ssize_t oled_hbm1_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return lcm_show(buf, oled_hbm1_val);
+}
+static ssize_t oled_hbm1_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	char value[LCM_BUF_MAX];
+	ssize_t ret;
+	ret = lcm_store(buf, count, oled_hbm1_val, sizeof(oled_hbm1_val));
+	mutex_lock(&lcm_lock);
+	strncpy(value, oled_hbm1_val, sizeof(value) - 1);
+	value[sizeof(value) - 1] = '\0';
+	mutex_unlock(&lcm_lock);
+	lcm_emit_event("oled_hbm1", value);
+	return ret;
+}
+static struct kobj_attribute oled_hbm1_attr = __ATTR(oled_hbm1, 0660, oled_hbm1_show, oled_hbm1_store);
+static int drm_mult_res(void)
+{
+	struct file *f;
+	char *buf;
+	ssize_t n;
+	loff_t pos = 0;
+	size_t i = 0;
+	unsigned int seen[8];
+	int cnt = 0;
+	f = filp_open(DRM_DSI_MODES_PATH, O_RDONLY, 0);
+	if (IS_ERR(f))
+		return 0;
+	buf = kmalloc(4096, GFP_KERNEL);
+	if (!buf) {
+		filp_close(f, NULL);
+		return 0;
+	}
+	n = kernel_read(f, buf, 4095, &pos);
+	filp_close(f, NULL);
+	if (n <= 0)
+		goto out;
+	buf[n] = '\0';
+	while (i < (size_t)n) {
+		size_t j = i;
+		size_t m;
+		unsigned int w = 0, h = 0, key;
+		int k, dup = 0;
+		while (j < (size_t)n && buf[j] >= '0' && buf[j] <= '9') {
+			w = w * 10 + (buf[j] - '0');
+			j++;
+		}
+		if (j > i && j < (size_t)n && buf[j] == 'x') {
+			m = j + 1;
+			while (m < (size_t)n && buf[m] >= '0' &&
+			       buf[m] <= '9') {
+				h = h * 10 + (buf[m] - '0');
+				m++;
+			}
+			if (m > j + 1 && w && h && h <= 0xffff) {
+				key = (w << 16) | h;
+				for (k = 0; k < cnt; k++)
+					if (seen[k] == key)
+						dup = 1;
+				if (!dup && cnt < (int)ARRAY_SIZE(seen))
+					seen[cnt++] = key;
+			}
+		}
+		while (i < (size_t)n && buf[i] != '\n')
+			i++;
+		i++;
+	}
+out:
+	kfree(buf);
+	return cnt > 1;
+}
+static ssize_t panel_mult_res_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", drm_mult_res());
+}
+static struct kobj_attribute panel_mult_res_attr = __ATTR(panel_mult_res, 0444, panel_mult_res_show, NULL);
+LCM_RW_ATTR(bl_16k_enable, bl_16k_enable, bl_16k_enable_val);
+LCM_RW_ATTR(dre_enable, dre_enable, dre_enable_val);
+static ssize_t elec_sre_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return lcm_show(buf, elec_sre_val);
+}
+static ssize_t elec_sre_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	ssize_t ret = lcm_store(buf, count, elec_sre_val, sizeof(elec_sre_val));
+	lcm_apply_elec_sre(elec_sre_val, "elec_sre");
+	return ret;
+}
+static struct kobj_attribute elec_sre_attr = __ATTR(elec_sre, 0660, elec_sre_show, elec_sre_store);
+static ssize_t elec_sre1_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return lcm_show(buf, elec_sre1_val);
+}
+static ssize_t elec_sre1_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	ssize_t ret = lcm_store(buf, count, elec_sre1_val, sizeof(elec_sre1_val));
+	lcm_apply_elec_sre(elec_sre1_val, "elec_sre1");
+	return ret;
+}
+static struct kobj_attribute elec_sre1_attr = __ATTR(elec_sre1, 0660, elec_sre1_show, elec_sre1_store);
+static ssize_t extic_enable_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "00\n");
+}
+static ssize_t extic_enable_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	return lcm_store(buf, count, extic_enable_val, sizeof(extic_enable_val));
+}
+static struct kobj_attribute extic_enable_attr = __ATTR(extic_enable, 0660, extic_enable_show, extic_enable_store);
+LCM_RW_ATTR(imei_ctl, imei_ctl, imei_ctl_val);
+static ssize_t lcm_sre_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return lcm_show(buf, lcm_sre_val);
+}
+static ssize_t lcm_sre_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	ssize_t ret = lcm_store(buf, count, lcm_sre_val, sizeof(lcm_sre_val));
+	lcm_emit_event("lcm_sre", lcm_sre_val);
+	return ret;
+}
+static struct kobj_attribute lcm_sre_attr = __ATTR(lcm_sre, 0660, lcm_sre_show, lcm_sre_store);
+static ssize_t lcm_sre1_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return lcm_show(buf, lcm_sre1_val);
+}
+static ssize_t lcm_sre1_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	ssize_t ret = lcm_store(buf, count, lcm_sre1_val, sizeof(lcm_sre1_val));
+	lcm_emit_event("lcm_sre1", lcm_sre1_val);
+	return ret;
+}
+static struct kobj_attribute lcm_sre1_attr = __ATTR(lcm_sre1, 0660, lcm_sre1_show, lcm_sre1_store);
+static ssize_t lcm_sre_max_level_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%02x\n", 6);
+}
+static ssize_t lcm_sre_max_level_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	return lcm_store(buf, count, lcm_sre_max_level_val, sizeof(lcm_sre_max_level_val));
+}
+static struct kobj_attribute lcm_sre_max_level_attr = __ATTR(lcm_sre_max_level, 0660, lcm_sre_max_level_show, lcm_sre_max_level_store);
+static ssize_t lcm_sre_max_level1_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%02x\n", 6);
+}
+static ssize_t lcm_sre_max_level1_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	return lcm_store(buf, count, lcm_sre_max_level1_val, sizeof(lcm_sre_max_level1_val));
+}
+static struct kobj_attribute lcm_sre_max_level1_attr = __ATTR(lcm_sre_max_level1, 0660, lcm_sre_max_level1_show, lcm_sre_max_level1_store);
+static ssize_t shutdown_flag_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return lcm_show(buf, shutdown_flag_val);
+}
+static ssize_t shutdown_flag_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	ssize_t ret = lcm_store(buf, count, shutdown_flag_val, sizeof(shutdown_flag_val));
+	lcm_emit_event("shutdown_flag", shutdown_flag_val);
+	return ret;
+}
+static struct kobj_attribute shutdown_flag_attr = __ATTR(shutdown_flag, 0660, shutdown_flag_show, shutdown_flag_store);
+static ssize_t sre_enable_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "03\n");
+}
+static ssize_t sre_enable_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	return lcm_store(buf, count, sre_enable_val, sizeof(sre_enable_val));
+}
+static struct kobj_attribute sre_enable_attr = __ATTR(sre_enable, 0660, sre_enable_show, sre_enable_store);
+static ssize_t sre1_enable_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "03\n");
+}
+static ssize_t sre1_enable_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	return lcm_store(buf, count, sre1_enable_val, sizeof(sre1_enable_val));
+}
+static struct kobj_attribute sre1_enable_attr = __ATTR(sre1_enable, 0660, sre1_enable_show, sre1_enable_store);
+static ssize_t vivo_esd_check_enable_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "01\n");
+}
+static ssize_t vivo_esd_check_enable_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	return lcm_store(buf, count, vivo_esd_check_enable_val, sizeof(vivo_esd_check_enable_val));
+}
+static struct kobj_attribute vivo_esd_check_enable_attr = __ATTR(vivo_esd_check_enable, 0660, vivo_esd_check_enable_show, vivo_esd_check_enable_store);
+LCM_RW_ATTR(oled_ore, oled_ore, oled_ore_val);
+LCM_RW_ATTR(oled_ore1, oled_ore1, oled_ore1_val);
+LCM_RW_ATTR(vivo_esd_check_ps, vivo_esd_check_ps, vivo_esd_check_ps_val);
+/* read one feature value out of the mi_disp disp_param dump (read-only) */
+static int mi_disp_feature_read(int id)
+{
+	struct file *f;
+	char buf[1024];
+	char key[32];
+	char *p;
+	ssize_t n;
+	loff_t pos = 0;
+
+	f = filp_open(MI_DISP_PARAM_PATH, O_RDONLY, 0);
+	if (IS_ERR(f))
+		return -1;
+	n = kernel_read(f, buf, sizeof(buf) - 1, &pos);
+	filp_close(f, NULL);
+	if (n <= 0)
+		return -1;
+	buf[n] = '\0';
+	snprintf(key, sizeof(key), "feature[%02d]:", id);
+	p = strstr(buf, key);
+	if (!p)
+		return -1;
+	p += strlen(key);
+	while (*p == ' ')
+		p++;
+	return simple_strtol(p, NULL, 10);
+}
+
+/* HBM is owned by Xiaomi's displayfeature HAL: report its live feature 1/22 state */
+static ssize_t hbm_status_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "owner=displayfeature-hal,hbm=%d,dbv=%d\n",
+			  mi_disp_feature_read(MI_FEAT_HBM),
+			  mi_disp_feature_read(MI_FEAT_HBM_DBV));
+}
+static struct kobj_attribute hbm_status_attr =
+	__ATTR(hbm_status, 0444, hbm_status_show, NULL);
 #define lcm1_attrs lcm_attrs
 static struct kobj_attribute *lcm_attrs[] = {
 	&panel_info_attr,
+	&hbm_status_attr,
 	&panel_name_attr,
 	&hbm_max_brightness_attr,
 	&aod_disp_info_attr,
 	&oled_hbm_attr,
 	&bl_level_attr,
 	&aod_bl_level_attr,
+	&screen_on_attr,
 	&dimming_speed_attr,
 	&error_info_attr,
 	&lcm_id_attr,
@@ -820,6 +957,26 @@ static struct kobj_attribute *lcm_attrs[] = {
 	&ltpo_mode_attr,
 	&hdr10p_bl_remap_attr,
 	&lcm_fps_attr,
+	&dc_dimming_attr,
+	&oled_hbm1_attr,
+	&oled_ore_attr,
+	&oled_ore1_attr,
+	&panel_mult_res_attr,
+	&bl_16k_enable_attr,
+	&dre_enable_attr,
+	&elec_sre_attr,
+	&elec_sre1_attr,
+	&extic_enable_attr,
+	&imei_ctl_attr,
+	&lcm_sre_attr,
+	&lcm_sre1_attr,
+	&lcm_sre_max_level_attr,
+	&lcm_sre_max_level1_attr,
+	&shutdown_flag_attr,
+	&sre_enable_attr,
+	&sre1_enable_attr,
+	&vivo_esd_check_enable_attr,
+	&vivo_esd_check_ps_attr,
 };
 static struct kobj_attribute *fp_attrs[] = {
 	&hbm_notify_enable_attr,
@@ -835,8 +992,7 @@ static int lcm_add_attrs(struct kset *kset, struct kobj_attribute **attrs, int n
 			pr_err("lcm_bridge: create %s failed: %d\n",
 			       attrs[i]->attr.name, ret);
 			while (--i >= 0)
-				sysfs_remove_file(&kset->kobj,
-						  &attrs[i]->attr);
+				sysfs_remove_file(&kset->kobj, &attrs[i]->attr);
 			return ret;
 		}
 		if (!strcmp(attrs[i]->attr.name, "colour_gamut") ||
@@ -857,11 +1013,12 @@ static void lcm_del_attrs(struct kset *kset, struct kobj_attribute **attrs, int 
 	for (i = 0; i < n; i++)
 		sysfs_remove_file(&kset->kobj, &attrs[i]->attr);
 }
-
 static void lcm_bridge_teardown(void)
 {
-	aod_carry_active = false;
-	cancel_delayed_work_sync(&aod_carry_work);
+	if (lcd_led_registered) {
+		led_classdev_unregister(&lcd_backlight_led);
+		lcd_led_registered = false;
+	}
 	if (lcm_event_kobj) {
 		kobject_del(lcm_event_kobj);
 		kobject_put(lcm_event_kobj);
@@ -883,7 +1040,6 @@ static void lcm_bridge_teardown(void)
 		lcm_kset = NULL;
 	}
 }
-
 static int __init lcm_bridge_init(void)
 {
 	int ret;
@@ -928,9 +1084,15 @@ static int __init lcm_bridge_init(void)
 	ret = lcm_add_attrs(fingerprint_kset, fp_attrs, ARRAY_SIZE(fp_attrs));
 	if (ret)
 		goto err;
-	aod_carry_active = true;
-	schedule_delayed_work(&aod_carry_work,
-			      msecs_to_jiffies(AOD_CARRY_POLL_MS));
+	{
+		int max = mi_disp_read_int(MI_BACKLIGHT_MAX, 0);
+		if (max > 0)
+			lcd_backlight_led.max_brightness = max;
+		if (led_classdev_register(NULL, &lcd_backlight_led))
+			pr_warn("lcm_bridge: lcd-backlight LED registration failed\n");
+		else
+			lcd_led_registered = true;
+	}
 	pr_debug("lcm_bridge: /sys/lcm, /sys/lcm1, /sys/fingerprint ready\n");
 	return 0;
 err:
@@ -944,5 +1106,5 @@ static void __exit lcm_bridge_exit(void)
 module_init(lcm_bridge_init);
 module_exit(lcm_bridge_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("/sys/lcm{,1} nodes for OriginOS");
+MODULE_DESCRIPTION("/sys/lcm{,1} nodes for OriginOS (HBM only, no brightness arbiter)");
 MODULE_AUTHOR("~jkoo");
