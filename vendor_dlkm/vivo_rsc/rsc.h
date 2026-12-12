@@ -7,7 +7,7 @@
 
 #define DRV_NAME "vivo_rsc"
 #define RSC_VAL_LEN 64
-#define RSC_MAX_BOOSTS 96
+#define RSC_MAX_BOOSTS 512
 #define RSC_UCLAMP_MAX 1024
 #define RSC_RT_PRIO 1
 #define RSC_UI_BOOST_MIN 512
@@ -21,6 +21,8 @@ extern unsigned int rsc_sys_boost_step;
 extern bool rsc_gate_qos;
 extern bool rsc_gate_svp;
 extern bool rsc_gate_engine;
+extern bool rsc_engine_master;
+bool rsc_eng_on(void);
 extern bool rsc_gate_mbd;
 
 bool rsc_log_enabled(void);
@@ -45,6 +47,7 @@ int rsc_topapp_util(char *buf, size_t len);
 int rsc_cpulimit_scene(int scene);
 bool rsc_cpulimit_active(void);
 int rsc_cpulimit_scene_active(void);
+int rsc_cpuset_uids(const char *path, unsigned int *out, int max);
 int rsc_vmstat_sum(const char *const *keys, int n, u64 *out);
 int rsc_freq_max_apply(u32 khz);
 bool rsc_freq_max_active(void);
@@ -62,6 +65,25 @@ int rsc_rt_affinity_apply(int enable, struct cpumask *target, const int *pids, i
 bool rsc_rt_affinity_active(void);
 void rsc_prime_mask(struct cpumask *m);
 void rsc_mask_parse(const char *s, struct cpumask *m);
+extern bool rsc_dyn_svp;
+extern bool rsc_memqos_debug;
+int rsc_ktop_set(const char *spec);
+void rsc_ktop_percent(int v);
+void rsc_ktop_get(bool *on, unsigned int *pct, unsigned int *last);
+int rsc_ktop_latency(char *buf, size_t len);
+int rsc_launch_apply(int id, int pid, int ms);
+int rsc_task_dump(const char *spec, char *buf, size_t len);
+int rsc_task_qos_apply(pid_t pid, int qos, int enable, int all_tasks);
+int rsc_sched_boost_apply(int rt_type, pid_t tid, int level);
+void rsc_launcher_rt_note(int on);
+int rsc_launcher_rt_get(void);
+int rsc_ui_boost_pid(int value);
+int rsc_svp_pin(pid_t tid, int enable);
+int rsc_bench_boost(int on);
+bool rsc_bench_active(void);
+int rsc_frame_qos(int id, int on);
+int rsc_frame_qos_dump(char *buf, size_t len);
+int rsc_umin_to_level(u32 umin);
 int rsc_memqos_apply(int n, const int *v);
 void rsc_memqos_get(bool *on, bool *wmark, bool *wall);
 bool rsc_pm_qos_active(void);
@@ -69,6 +91,15 @@ int rsc_buddyinfo(u64 *free_pages, u64 *blocks, u64 *suitable);
 int rsc_cpu_lines(char *buf, size_t size);
 int rsc_cpu_maxfreq(int cpu);
 unsigned long rsc_deduped(void);
+void rsc_trace(const char *fmt, ...);
+extern bool rsc_log_writes;
+struct kobj_attribute;
+void rsc_wlog(const struct kobj_attribute *attr, const char *buf, size_t len);
+bool rsc_read_ok(const struct kobj_attribute *attr);
+bool rsc_reads_on(void);
+void rsc_tr_flush_now(void);
+extern bool rsc_g_boost, rsc_g_caps, rsc_g_aff, rsc_g_freq, rsc_g_mem,
+	    rsc_g_cg, rsc_g_misc;
 bool rsc_mbd_enabled(void);
 bool rsc_system_boost_active(void);
 int rsc_topapp_boost(u32 umin);
@@ -117,4 +148,13 @@ extern struct kobj_attribute rt_ui_boost_to_prime_attr;
 extern struct kobj_attribute memqos_param_attr;
 extern struct kobj_attribute refault_attr;
 extern struct kobj_attribute slowpath_attr;
+extern struct kobj_attribute rsc_dyn_svp_enable_attr;
+extern struct kobj_attribute memqos_debug_enable_attr;
+extern struct kobj_attribute ktop_set_attr;
+extern struct kobj_attribute ktop_percent_attr;
+extern struct kobj_attribute ktop_latency_attr;
+extern struct kobj_attribute launch_attr;
+extern struct kobj_attribute get_specific_tid_attr;
+extern struct kobj_attribute cpu_multi_benchmack_attr;
+extern struct kobj_attribute frame_qos_list_attr;
 #endif

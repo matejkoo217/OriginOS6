@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/fs.h>
 #include <linux/init.h>
+#include <linux/ktime.h>
 #include <linux/kobject.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -36,6 +37,7 @@ static struct kobject *rsc_memqos_kobj;
 static struct kobject *rsc_sys_heap_kobj;
 static struct kobject *rsc_sys_heap_charge_kobj;
 static struct kobject *rsc_vgarph_kobj;
+static struct kobject *rsc_bgc_kobj;
 static struct proc_dir_entry *vivo_rsc_dir;
 static struct proc_dir_entry *rsc_proc_entries[RSC_PROC_ENTRIES];
 static const char *const rsc_proc_names[RSC_PROC_ENTRIES] = {
@@ -46,6 +48,13 @@ static const char *const rsc_proc_names[RSC_PROC_ENTRIES] = {
 	"mem_blocks_mb",
 	"mem_antifrag",
 };
+#define RSC_AWARE_PROC_ENTRIES	3
+static struct proc_dir_entry *vivo_bgc_dir;
+static struct proc_dir_entry *rsc_bgc_query_entry;
+static struct proc_dir_entry *aware_dir;
+static struct proc_dir_entry *aware_proc_entries[RSC_AWARE_PROC_ENTRIES];
+static struct proc_dir_entry *bootprof_entry;
+static struct proc_dir_entry *bootvprof_entry;
 bool rsc_permissive = true;
 module_param(rsc_permissive, bool, 0644);
 MODULE_PARM_DESC(rsc_permissive, "world-writable (0666) nodes (default 1); 0 = strict 0660 root:system");
@@ -105,50 +114,60 @@ static struct kobj_attribute _name##_attr =				\
 RSC_SHOW_INERT(_name)							\
 static struct kobj_attribute _name##_attr =				\
 	__ATTR(_name, 0440, _name##_show, NULL)
-RSC_ATTR_ECHO(ktop_latency);
-RSC_ATTR_ECHO(ktop_percent);
-RSC_ATTR_ECHO(ktop_set);
+#define RSC_ATTR_RW_ALIAS(_sym, _name)					\
+RSC_SHOW_INERT(_sym)							\
+RSC_STORE_INERT(_sym)							\
+static struct kobj_attribute _sym##_attr =				\
+	__ATTR(_name, 0660, _sym##_show, _sym##_store)
+RSC_ATTR_RW(appboost_late);
+RSC_ATTR_RW(rsc_trace_enable);
+RSC_ATTR_RW(higqos_slowpath_timeout);
+RSC_ATTR_RW(lowqos_slowpath_tcnt);
+RSC_ATTR_RW(midqos_slowpath_tcnt);
+RSC_ATTR_RW(memqos_filemap_fault_trace_enabled);
+RSC_ATTR_RW(memqos_mb_pg_pool_maxpages);
+RSC_ATTR_RW(memqos_page_pool);
+RSC_ATTR_RW(memqos_page_pool_enabled);
+RSC_ATTR_RW(memqos_rc_pg_pool_maxpages);
+RSC_ATTR_RW(memqos_slowpath_trace_enabled);
+RSC_ATTR_RW(memqos_unmb_pg_pool_maxpages);
+RSC_ATTR_RW(memqos_wait_time);
+RSC_ATTR_RW(slowpath_max_tcnt);
+RSC_ATTR_RW(slowpath_trace_time_limit);
+RSC_ATTR_RW_ALIAS(fas_mem_enable, enable);
 RSC_ATTR_RW(binder_cmd);
 RSC_ATTR_RW(binder_event);
 RSC_ATTR_RW(binder_frozen_callback);
 RSC_ATTR_RW(binder_frozen_callback_cmd);
 RSC_ATTR_RW(get_fork_pid);
-RSC_ATTR_RW(get_specific_tid);
-RSC_ATTR_RW(launch);
-RSC_ATTR_RW(frame_qos_list);
 RSC_ATTR_RW(rsc_gpu_freq_break);
 RSC_ATTR_ECHO(vaudit_switch);
 RSC_ATTR_ECHO(vaudit_syscheck);
 RSC_ATTR_RW(vaudit);
-RSC_ATTR_RW(appboost_late);
-RSC_ATTR_RW(rsc_trace_enable);
-RSC_ATTR_RW(rsc_dyn_svp_enable);
-RSC_ATTR_RW(cpu_multi_benchmack);
 RSC_ATTR_RW(sort_util_pid);
 RSC_ATTR_RW(support_vboostsdk);
 RSC_ATTR_RW(deplist_waker);
 RSC_ATTR_RW(fla_comm_launch);
 RSC_ATTR_RW(fla_echo_break_freq_enable);
 RSC_ATTR_RW(fla_support_non);
-RSC_ATTR_RW(enable);
-RSC_ATTR_RW_644(higqos_slowpath_timeout);
-RSC_ATTR_RW_644(lowqos_slowpath_tcnt);
-RSC_ATTR_RW_644(memqos_debug_enable);
-RSC_ATTR_RW_644(memqos_filemap_fault_trace_enabled);
-RSC_ATTR_RW_644(memqos_mb_pg_pool_maxpages);
-RSC_ATTR_RW_644(memqos_page_pool);
-RSC_ATTR_RW_644(memqos_page_pool_enabled);
-RSC_ATTR_RW_644(memqos_rc_pg_pool_maxpages);
-RSC_ATTR_RW_644(memqos_slowpath_trace_enabled);
-RSC_ATTR_RW_644(memqos_unmb_pg_pool_maxpages);
-RSC_ATTR_RW_644(memqos_wait_time);
-RSC_ATTR_RW_644(midqos_slowpath_tcnt);
-RSC_ATTR_RW_644(slowpath_max_tcnt);
-RSC_ATTR_RW_644(slowpath_trace_time_limit);
 RSC_ATTR_RW(sys_heap_pools_charge);
 RSC_ATTR_RW(ray_tracing);
+RSC_ATTR_RW_ALIAS(bgc_binder_cmd, binder_cmd);
+RSC_ATTR_RW_ALIAS(bgc_binder_event, binder_event);
+RSC_ATTR_RW_ALIAS(bgc_binder_frozen_callback, binder_frozen_callback);
+RSC_ATTR_RW_ALIAS(bgc_binder_frozen_callback_cmd, binder_frozen_callback_cmd);
+
+static struct attribute *rsc_bgc_attrs[] = {
+	&bgc_binder_cmd_attr.attr,
+	&bgc_binder_event_attr.attr,
+	&bgc_binder_frozen_callback_attr.attr,
+	&bgc_binder_frozen_callback_cmd_attr.attr,
+	NULL,
+};
 
 static struct attribute *rsc_root_attrs[] = {
+	&appboost_late_attr.attr,
+	&rsc_trace_enable_attr.attr,
 	&ktop_fpid_attr.attr,
 	&ktop_latency_attr.attr,
 	&ktop_percent_attr.attr,
@@ -178,9 +197,7 @@ static struct attribute *rsc_root_attrs[] = {
 	&vaudit_switch_attr.attr,
 	&vaudit_syscheck_attr.attr,
 	&vaudit_attr.attr,
-	&appboost_late_attr.attr,
 	&rsc_boost_attr.attr,
-	&rsc_trace_enable_attr.attr,
 	&rsc_dyn_svp_enable_attr.attr,
 	&rsc_cpu_status_attr.attr,
 	NULL,
@@ -214,7 +231,7 @@ static struct attribute *rsc_fas_gpu_attrs[] = {
 	NULL,
 };
 static struct attribute *rsc_fas_mem_attrs[] = {
-	&enable_attr.attr,
+	&fas_mem_enable_attr.attr,
 	NULL,
 };
 static struct attribute *rsc_afs_attrs[] = {
@@ -237,20 +254,20 @@ static struct attribute *rsc_mbd_attrs[] = {
 	NULL,
 };
 static struct attribute *rsc_memqos_attrs[] = {
+	&memqos_debug_enable_attr.attr,
+	&memqos_param_attr.attr,
+	&min_free_kbytes_boost_attr.attr,
 	&higqos_slowpath_timeout_attr.attr,
 	&lowqos_slowpath_tcnt_attr.attr,
-	&memqos_debug_enable_attr.attr,
+	&midqos_slowpath_tcnt_attr.attr,
 	&memqos_filemap_fault_trace_enabled_attr.attr,
 	&memqos_mb_pg_pool_maxpages_attr.attr,
 	&memqos_page_pool_attr.attr,
 	&memqos_page_pool_enabled_attr.attr,
-	&memqos_param_attr.attr,
 	&memqos_rc_pg_pool_maxpages_attr.attr,
 	&memqos_slowpath_trace_enabled_attr.attr,
 	&memqos_unmb_pg_pool_maxpages_attr.attr,
 	&memqos_wait_time_attr.attr,
-	&midqos_slowpath_tcnt_attr.attr,
-	&min_free_kbytes_boost_attr.attr,
 	&slowpath_max_tcnt_attr.attr,
 	&slowpath_trace_time_limit_attr.attr,
 	NULL,
@@ -400,6 +417,186 @@ static const struct proc_ops *rsc_proc_ops_for(const char *name)
 		return &rsc_proc_antifrag_ops;
 	return &rsc_proc_ops;
 }
+static int rsc_user_buf(const char __user *ubuf, size_t len, char *b, size_t size)
+{
+	if (len >= size)
+		len = size - 1;
+	if (copy_from_user(b, ubuf, len))
+		return -EFAULT;
+	b[len] = '\0';
+	return 0;
+}
+static bool rsc_aware_on = true;
+static const char *const rsc_aware_fg_paths[] = {
+	"/dev/cpuset/top-app/tasks",
+};
+static const char *const rsc_aware_bg_paths[] = {
+	"/dev/cpuset/background/tasks",
+	"/dev/cpuset/system-background/tasks",
+};
+static ssize_t rsc_aware_ctrl_read(struct file *file, char __user *ubuf, size_t len, loff_t *ppos)
+{
+	char b[8];
+	int n = scnprintf(b, sizeof(b), "%d\n", rsc_aware_on ? 1 : 0);
+
+	return simple_read_from_buffer(ubuf, len, ppos, b, n);
+}
+static ssize_t rsc_aware_ctrl_write(struct file *file, const char __user *ubuf, size_t len, loff_t *ppos)
+{
+	char b[16];
+	int v;
+	int rc;
+
+	rc = rsc_user_buf(ubuf, len, b, sizeof(b));
+	if (rc)
+		return rc;
+	if (!kstrtoint(b, 0, &v))
+		WRITE_ONCE(rsc_aware_on, v != 0);
+	return len;
+}
+static const struct proc_ops rsc_aware_ctrl_ops = {
+	.proc_read = rsc_aware_ctrl_read,
+	.proc_write = rsc_aware_ctrl_write,
+};
+static int rsc_aware_uids(bool fg, unsigned int *out, int max)
+{
+	const char *const *paths = fg ? rsc_aware_fg_paths :
+					rsc_aware_bg_paths;
+	int np = fg ? ARRAY_SIZE(rsc_aware_fg_paths) :
+		      ARRAY_SIZE(rsc_aware_bg_paths);
+	unsigned int tmp[64];
+	int i, j, k, n, count = 0;
+
+	for (i = 0; i < np && count < max; i++) {
+		n = rsc_cpuset_uids(paths[i], tmp, ARRAY_SIZE(tmp));
+		for (j = 0; j < n && count < max; j++) {
+			bool seen = false;
+			for (k = 0; k < count; k++)
+				if (out[k] == tmp[j]) {
+					seen = true;
+					break;
+				}
+			if (!seen)
+				out[count++] = tmp[j];
+		}
+	}
+	return count;
+}
+static ssize_t rsc_aware_uids_read(struct file *file, char __user *ubuf, size_t len, loff_t *ppos, bool fg)
+{
+	unsigned int uids[64];
+	char b[512];
+	int i, n = 0, count;
+
+	if (!rsc_reads_on())
+		return simple_read_from_buffer(ubuf, len, ppos, "0\n", 2);
+	if (!READ_ONCE(rsc_aware_on))
+		return simple_read_from_buffer(ubuf, len, ppos, "0\n", 2);
+	count = rsc_aware_uids(fg, uids, ARRAY_SIZE(uids));
+	if (!count)
+		return simple_read_from_buffer(ubuf, len, ppos, "0\n", 2);
+	for (i = 0; i < count; i++)
+		n += scnprintf(b + n, sizeof(b) - n, "%s%u", i ? " " : "",
+			       uids[i]);
+	n += scnprintf(b + n, sizeof(b) - n, "\n");
+	return simple_read_from_buffer(ubuf, len, ppos, b, n);
+}
+static ssize_t rsc_aware_fg_uids_read(struct file *file, char __user *ubuf, size_t len, loff_t *ppos)
+{
+	return rsc_aware_uids_read(file, ubuf, len, ppos, true);
+}
+static ssize_t rsc_aware_bg_uids_read(struct file *file, char __user *ubuf, size_t len, loff_t *ppos)
+{
+	return rsc_aware_uids_read(file, ubuf, len, ppos, false);
+}
+static const struct proc_ops rsc_aware_uids_ops = {
+	.proc_read = rsc_aware_bg_uids_read,
+	.proc_write = rsc_proc_write,
+};
+static const struct proc_ops rsc_aware_fg_uids_ops = {
+	.proc_read = rsc_aware_fg_uids_read,
+	.proc_write = rsc_proc_write,
+};
+static const struct proc_ops *rsc_aware_ops_for(const char *name)
+{
+	if (!strcmp(name, "aware_ctrl"))
+		return &rsc_aware_ctrl_ops;
+	if (!strcmp(name, "fg_uids"))
+		return &rsc_aware_fg_uids_ops;
+	return &rsc_aware_uids_ops;
+}
+static const char *const rsc_aware_proc_names[RSC_AWARE_PROC_ENTRIES] = {
+	"aware_ctrl",
+	"bg_uids",
+	"fg_uids",
+};
+static ssize_t rsc_bootprof_read(struct file *file, char __user *ubuf, size_t len, loff_t *ppos)
+{
+	char b[32];
+	int n = scnprintf(b, sizeof(b), "%llu\n",  ktime_get_boottime_ns() / NSEC_PER_MSEC);
+	return simple_read_from_buffer(ubuf, len, ppos, b, n);
+}
+static const struct proc_ops rsc_bootprof_ops = {
+	.proc_read = rsc_bootprof_read,
+	.proc_write = rsc_proc_write,
+};
+static char rsc_bootvprof_val[RSC_VAL_LEN];
+static ssize_t rsc_bootvprof_read(struct file *file, char __user *ubuf, size_t len, loff_t *ppos)
+{
+	char b[RSC_VAL_LEN + 2];
+	int n;
+
+	if (!rsc_bootvprof_val[0])
+		return simple_read_from_buffer(ubuf, len, ppos, "0\n", 2);
+	n = scnprintf(b, sizeof(b), "%s\n", rsc_bootvprof_val);
+	return simple_read_from_buffer(ubuf, len, ppos, b, n);
+}
+static ssize_t rsc_bootvprof_write(struct file *file, const char __user *ubuf, size_t len, loff_t *ppos)
+{
+	size_t n = len;
+	if (n >= sizeof(rsc_bootvprof_val))
+		n = sizeof(rsc_bootvprof_val) - 1;
+	if (copy_from_user(rsc_bootvprof_val, ubuf, n))
+		return -EFAULT;
+	rsc_bootvprof_val[n] = '\0';
+	strim(rsc_bootvprof_val);
+	return len;
+}
+static const struct proc_ops rsc_bootvprof_ops = {
+	.proc_read = rsc_bootvprof_read,
+	.proc_write = rsc_bootvprof_write,
+};
+static struct proc_dir_entry *rsc_proc_add(struct proc_dir_entry *dir, const char *name, const struct proc_ops *ops)
+{
+	struct proc_dir_entry *e = proc_create(name, rsc_permissive ? 0666 : 0660, dir, ops);
+	if (!e)
+		return NULL;
+	if (!rsc_permissive)
+		proc_set_user(e, KUIDT_INIT(RSC_SYSTEM_UID),
+			      KGIDT_INIT(RSC_SYSTEM_GID));
+	return e;
+}
+static bool rsc_path_exists(const char *path)
+{
+	struct path p;
+	if (kern_path(path, LOOKUP_FOLLOW, &p))
+		return false;
+	path_put(&p);
+	return true;
+}
+static struct proc_dir_entry *rsc_proc_mkdir(const char *name, const char *path)
+{
+	struct proc_dir_entry *dir;
+	if (rsc_path_exists(path)) {
+		pr_info(DRV_NAME ": %s owned by another driver, skipped\n",
+			path);
+		return NULL;
+	}
+	dir = proc_mkdir(name, NULL);
+	if (!dir)
+		pr_warn(DRV_NAME ": %s unavailable\n", path);
+	return dir;
+}
 static void vivo_rsc_cleanup(void)
 {
 	int i;
@@ -414,6 +611,33 @@ static void vivo_rsc_cleanup(void)
 		proc_remove(vivo_rsc_dir);
 		vivo_rsc_dir = NULL;
 	}
+	if (rsc_bgc_query_entry) {
+		proc_remove(rsc_bgc_query_entry);
+		rsc_bgc_query_entry = NULL;
+	}
+	if (vivo_bgc_dir) {
+		proc_remove(vivo_bgc_dir);
+		vivo_bgc_dir = NULL;
+	}
+	for (i = 0; i < RSC_AWARE_PROC_ENTRIES; i++) {
+		if (aware_proc_entries[i]) {
+			proc_remove(aware_proc_entries[i]);
+			aware_proc_entries[i] = NULL;
+		}
+	}
+	if (aware_dir) {
+		proc_remove(aware_dir);
+		aware_dir = NULL;
+	}
+	if (bootprof_entry) {
+		proc_remove(bootprof_entry);
+		bootprof_entry = NULL;
+	}
+	if (bootvprof_entry) {
+		proc_remove(bootvprof_entry);
+		bootvprof_entry = NULL;
+	}
+	kobject_put(rsc_bgc_kobj);
 	kobject_put(rsc_vgarph_kobj);
 	kobject_put(rsc_sys_heap_charge_kobj);
 	kobject_put(rsc_sys_heap_kobj);
@@ -427,6 +651,7 @@ static void vivo_rsc_cleanup(void)
 	kobject_put(rsc_svp_kobj);
 	kobject_put(rsc_kobj);
 	rsc_vgarph_kobj = NULL;
+	rsc_bgc_kobj = NULL;
 	rsc_sys_heap_charge_kobj = NULL;
 	rsc_sys_heap_kobj = NULL;
 	rsc_memqos_kobj = NULL;
@@ -505,12 +730,25 @@ static int __init vivo_rsc_init(void)
 	rc = rsc_add_files(rsc_vgarph_kobj, "/sys/rsc/vgarph", rsc_vgarph_attrs, 0660);
 	if (rc)
 		goto err;
-	vivo_rsc_dir = proc_mkdir("vivo_rsc", NULL);
-	if (!vivo_rsc_dir) {
+	rsc_bgc_kobj = kobject_create_and_add("vivo_bgc", NULL);
+	if (!rsc_bgc_kobj) {
 		rc = -ENOMEM;
 		goto err;
 	}
-	for (i = 0; i < RSC_PROC_ENTRIES; i++) {
+	rc = rsc_add_files(rsc_bgc_kobj, "/sys/vivo_bgc", rsc_bgc_attrs, 0660);
+	if (rc)
+		goto err;
+	if (rsc_path_exists("/proc/vivo_rsc")) {
+		pr_info(DRV_NAME ": /proc/vivo_rsc owned by another driver, skipped\n");
+		vivo_rsc_dir = NULL;
+	} else {
+		vivo_rsc_dir = proc_mkdir("vivo_rsc", NULL);
+		if (!vivo_rsc_dir) {
+			rc = -ENOMEM;
+			goto err;
+		}
+	}
+	for (i = 0; vivo_rsc_dir && i < RSC_PROC_ENTRIES; i++) {
 		rsc_proc_entries[i] = proc_create(rsc_proc_names[i],
 					rsc_permissive ? 0666 : 0660,
 					vivo_rsc_dir, rsc_proc_ops_for(rsc_proc_names[i]));
@@ -523,10 +761,37 @@ static int __init vivo_rsc_init(void)
 				      KUIDT_INIT(RSC_SYSTEM_UID),
 				      KGIDT_INIT(RSC_SYSTEM_GID));
 	}
-	pr_info(DRV_NAME ": loaded (/sys/rsc, /proc/vivo_rsc)%s\n",
+	vivo_bgc_dir = rsc_proc_mkdir("vivo_bgc", "/proc/vivo_bgc");
+	if (vivo_bgc_dir)
+		rsc_bgc_query_entry = rsc_proc_add(vivo_bgc_dir,
+						   "binder_block_query",
+						   &rsc_proc_ops);
+	aware_dir = rsc_proc_mkdir("aware", "/proc/aware");
+	if (aware_dir) {
+		for (i = 0; i < RSC_AWARE_PROC_ENTRIES; i++)
+			aware_proc_entries[i] =
+				rsc_proc_add(aware_dir, rsc_aware_proc_names[i],
+					     rsc_aware_ops_for(rsc_aware_proc_names[i]));
+	}
+	if (rsc_path_exists("/proc/bootprof"))
+		pr_info(DRV_NAME ": /proc/bootprof owned by another driver, skipped\n");
+	else
+		bootprof_entry = rsc_proc_add(NULL, "bootprof", &rsc_bootprof_ops);
+	if (rsc_path_exists("/proc/bootvprof"))
+		pr_info(DRV_NAME ": /proc/bootvprof owned by another driver, skipped\n");
+	else
+		bootvprof_entry = rsc_proc_add(NULL, "bootvprof", &rsc_bootvprof_ops);
+	pr_info(DRV_NAME ": loaded (/sys/rsc, /sys/vivo_bgc, /proc/vivo_rsc, /proc/vivo_bgc, /proc/aware, /proc/bootprof)%s\n",
 		rsc_permissive ? " [permissive 0666]" : "");
+	pr_err(DRV_NAME ": INIT-OK nodes+proc created engine=%d\n",
+	       READ_ONCE(rsc_engine_master));
+	rsc_trace("module init done (nodes+proc created)");
+	rsc_tr_flush_now();
 	return 0;
 err:
+	pr_err(DRV_NAME ": INIT-FAILED rc=%d\n", rc);
+	rsc_trace("module init FAILED rc=%d", rc);
+	rsc_tr_flush_now();
 	vivo_rsc_cleanup();
 	return rc;
 }
