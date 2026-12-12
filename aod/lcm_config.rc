@@ -1,0 +1,3 @@
+#🐥 i know i said no system edit but some things are impossible, also its cosmetic only sooo.
+on post-fs-data
+    exec - root root -- /system/bin/mount --bind /vendor/etc/lcm_config/LcmMapNit.json /system/etc/LcmConfig/LcmMapNit.json
