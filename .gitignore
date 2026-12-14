@@ -3,7 +3,7 @@
 /zDEPRACTED
 *.java
 *.smali
-/vendor_dlkm/vendor_dlkm
+/vendor_dlkm/515/vendor_dlkm
 *.ko
 *.o
 *.cmd
@@ -27,7 +27,7 @@ resetprop
 /lra/fuxi
 /face/facehal
 init/avb/oemvgc.pem
-/vendor_dlkm/vivo_rsc/fuxi
+/vendor_dlkm/515/vivo_rsc/fuxi
 /boot/fuxi
 overlays/debug.keystore
 /overlays/VivoFrameworksResRRO/build
@@ -39,3 +39,4 @@ overlays/VivoFrameworksResRRO.apk.idsig
 *.d
 vendor_dlkm/kbuild.lock
 /screenoff/fuxi
+/vendor_dlkm/618
