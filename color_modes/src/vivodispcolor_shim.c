@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// vivodispcolor_shim - give the old vivo display-colour HAL the transactions
+// vivodispcolor_shim - give the old miui display-colour HAL the transactions
 // OriginOS 6 framework expects, by mapping them onto the Xiaomi PCC.
 #define LOG_TAG "vivodisp-shim"
 

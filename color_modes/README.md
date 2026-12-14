@@ -149,3 +149,17 @@ sends them to system_server:
    `ro.vendor.vivo.hardware.game.sdr2hdr:<key>` at boot; without the
    attribute those properties are absent and zygote/system_server fall back
    to the defaults (`false`).
+
+**HDR:** the display mode passes through the HDR request is `mode 9`, the
+patch only forces 7/0, and `libstc-uiq` no longer self-applies on
+startup/resume (only when the effective intent changes). The game-filter PCC
+is still SDR-only (the Xiaomi HAL skips expert mode while HDR is active), so
+HDR content is not filtered but it is no longer forced to SDR.
+
+`libstc-uiq` owns nothing but that colour-scheme mapping now: the old `mode 9 ->
+/sys/lcm/bl_level` HDR→HBM watcher and the Settings-slider clone replay are
+gone. HDR brightness is the display driver's job (`msm_drm` clone ×2.26 armed 
+from the DRM connector HDR state, HBM stays off), HBM is `lcm_bridge`'s 
+`oled_hbm`/`lcm_sre`/`bl_level>=2048` ladder (feature 1/22), SDR brightness
+is the framework's, and the composer gets a fuxi `backlight_calib_*.xml` so its
+nits mapping is real (not `-1`).
