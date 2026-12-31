@@ -1,4 +1,4 @@
-# OriginOS6 fixes
+# OriginOS6 fixes - DEPRACTED, Moved on to OriginOS7!
 
 ### All fixes are developed and provided by me, [ @matejkoooo](https://t.me/matejkoooo), and are shared **AS IS**, without any guarantees or warranties.
 
