@@ -491,16 +491,17 @@ static void gating_refresh(void)
 }
 struct action {
 	const char *label;
+	int key;
 	const char *cmd;
 };
 static const struct action actions[] = {
-	{ "c", "am start -a android.intent.action.DIAL" },
-	{ "m", "input keyevent KEYCODE_MEDIA_PLAY_PAUSE" },
-	{ "e", "am start -a android.intent.action.VIEW" },
-	{ "o", "monkey -p com.tencent.mobileqq -c android.intent.category.LAUNCHER 1" },
-	{ "w", "monkey -p com.tencent.mm -c android.intent.category.LAUNCHER 1" },
-	{ "swipe_up", "true" },
-	{ "swipe_down", "am start -a android.media.action.VIVO_STILL_IMAGE_CAMERA_SECURE -n com.android.camera/com.android.camera.SecureCameraActivity -f 0x10018000 --es wave_open_application 0 --es SlideToCamera wakeup" },
+	{ "c", 46, NULL },	/* KEY_C -> Android C 31: dialer */
+	{ "m", 50, NULL },	/* KEY_M -> Android M 41: media play/pause */
+	{ "e", 18, NULL },	/* KEY_E -> Android E 33: browser */
+	{ "o", 24, NULL },	/* KEY_O -> Android O 43: QQ */
+	{ "w", 17, NULL },	/* KEY_W -> Android W 51: WeChat */
+	{ "swipe_up", 0, "true" },
+	{ "swipe_down", 0, "am start -a android.media.action.VIVO_STILL_IMAGE_CAMERA_SECURE -n com.android.camera/com.android.camera.SecureCameraActivity -f 0x10018000 --es wave_open_application 0 --es SlideToCamera wakeup" },
 };
 static void *screen_watch(void *arg)
 {
@@ -544,12 +545,68 @@ static void *screen_watch(void *arg)
 	}
 	return NULL;
 }
-static void act(const char *name)
+#define GESTURE_POINTS 10
+static void write_gesture_points(const struct stroke *s)
+{
+	float cum[MAX_PTS], total;
+	struct pt r[GESTURE_POINTS];
+	char buf[256];
+	int i, j = 0, len = 0, n = GESTURE_POINTS;
+	if (!s || s->n < 2)
+		return;
+	cum[0] = 0;
+	for (i = 1; i < s->n; i++)
+		cum[i] = cum[i - 1] + dist(&s->p[i - 1], &s->p[i]);
+	total = cum[s->n - 1];
+	if (total < 1.0f)
+		return;
+	for (i = 0; i < n; i++) {
+		float t = total * i / (n - 1);
+		while (j < s->n - 2 && cum[j + 1] < t)
+			j++;
+		if (cum[j + 1] > cum[j]) {
+			float f = (t - cum[j]) / (cum[j + 1] - cum[j]);
+			r[i].x = s->p[j].x + (s->p[j + 1].x - s->p[j].x) * f;
+			r[i].y = s->p[j].y + (s->p[j + 1].y - s->p[j].y) * f;
+		} else {
+			r[i] = s->p[j];
+		}
+	}
+	for (i = 0; i < n; i++) {
+		int x = (int)(r[i].x / 10.0f + 0.5f);
+		int y = (int)(r[i].y / 10.0f + 0.5f);
+		if (x < 0) x = 0;
+		if (x > 1079) x = 1079;
+		if (y < 0) y = 0;
+		if (y > 2399) y = 2399;
+		len += snprintf(buf + len, sizeof(buf) - len, "%d %d ", x, y);
+	}
+	snprintf(buf + len, sizeof(buf) - len, "65535 ");
+	kobj_write("/sys/touchscreen/gesture_point", buf);
+}
+static void act(const char *name, const struct stroke *s)
 {
 	const struct gate *g = gate_for(name);
+	const struct action *a = NULL;
 	size_t i;
 	if (!action_allowed(name)) {
 		printf("action %s: suppressed (vivo setting off)\n", name);
+		fflush(stdout);
+		return;
+	}
+	for (i = 0; i < sizeof(actions) / sizeof(actions[0]); i++) {
+		if (!strcmp(actions[i].label, name)) {
+			a = &actions[i];
+			break;
+		}
+	}
+	if (a && a->key) {
+		char kbuf[16];
+		write_gesture_points(s);
+		snprintf(kbuf, sizeof(kbuf), "%d", a->key);
+		wake_started();
+		kobj_write("/sys/touchscreen/gesture_key", kbuf);
+		printf("action %s: vivo key %d\n", name, a->key);
 		fflush(stdout);
 		return;
 	}
@@ -563,13 +620,11 @@ static void act(const char *name)
 			run_cmd("service call activity_task 65 i32 4 " ">/dev/null 2>&1");
 		}
 	}
-	for (i = 0; i < sizeof(actions) / sizeof(actions[0]); i++) {
-		if (!strcmp(actions[i].label, name)) {
-			printf("action %s: %s\n", name, actions[i].cmd);
-			fflush(stdout);
-			run_cmd(actions[i].cmd);
-			return;
-		}
+	if (a && a->cmd) {
+		printf("action %s: %s\n", name, a->cmd);
+		fflush(stdout);
+		run_cmd(a->cmd);
+		return;
 	}
 	printf("action %s: none\n", name);
 	fflush(stdout);
@@ -649,10 +704,10 @@ static void handle_tap(float cx, float cy)
 		tap_valid = 0;
 		g_tap_pending = 0;
 		if (action_allowed("tap")) {
-			printf("double tap -> wake\n");
+			printf("double tap -> vivo key 143\n");
 			fflush(stdout);
 			wake_started();
-			run_cmd("input keyevent KEYCODE_WAKEUP");
+			kobj_write("/sys/touchscreen/gesture_key", "143");
 		} else {
 			printf("double tap: suppressed (setting off)\n");
 			fflush(stdout);
@@ -981,7 +1036,7 @@ static void handle_stroke(struct stroke *s, const char *enrol, struct tpl *tpl, 
 		if (stroke_is_vertical_swipe(s, &up)) {
 			printf("gesture=swipe_%s points=%d\n", up ? "up" : "down", s->n);
 			fflush(stdout);
-			act(up ? "swipe_up" : "swipe_down");
+			act(up ? "swipe_up" : "swipe_down", s);
 			stroke_reset(s);
 			return;
 		}
@@ -1024,7 +1079,7 @@ static void handle_stroke(struct stroke *s, const char *enrol, struct tpl *tpl, 
 			printf("learned %s\n", tpl[best].name);
 			fflush(stdout);
 		}
-		act(tpl[best].name);
+		act(tpl[best].name, s);
 	} else {
 		printf("no match (best=%s %d.%02d, second=%s %d.%02d, "
 		       "points=%d match=%lldms)\n",
